@@ -6,11 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -143,11 +147,101 @@ func grantOperatorRole(ctx context.Context) error {
 	}
 }
 
-// fakeConsole serves one site with two zones and three forwards, and fails the
-// test on anything but a GET: this milestone must never write.
+const (
+	forwardsPath = "/proxy/network/api/s/default/rest/portforward"
+	// refusedPort is a WAN port that the fake console does not accept.
+	refusedPort = "25999"
+)
+
+// fakeConsole serves one site with two zones and three forwards. It fails the
+// test on a write unless writable is set.
 type fakeConsole struct {
 	*httptest.Server
-	down atomic.Bool
+	down     atomic.Bool
+	writable atomic.Bool
+
+	mu       sync.Mutex
+	nextID   int
+	forwards []map[string]any
+}
+
+// find returns a copy of the forward with the name, or nil.
+func (f *fakeConsole) find(name string) map[string]any {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, forward := range f.forwards {
+		if forward["name"] == name {
+			return maps.Clone(forward)
+		}
+	}
+	return nil
+}
+
+// change edits the forward with the name, as somebody could in the UI.
+func (f *fakeConsole) change(name string, fields map[string]any) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, forward := range f.forwards {
+		if forward["name"] == name {
+			maps.Copy(forward, fields)
+			return
+		}
+	}
+}
+
+func (f *fakeConsole) add(forward map[string]any) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.nextID++
+	forward["_id"] = "f" + strconv.Itoa(f.nextID)
+	f.forwards = append(f.forwards, forward)
+}
+
+// serveForwards answers like the undocumented API.
+func (f *fakeConsole) serveForwards(t *testing.T, w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, forwardsPath), "/")
+	reply := func(status int, code, message string, data any) {
+		w.WriteHeader(status)
+		body := map[string]any{"meta": map[string]string{"rc": code, "msg": message}, "data": data}
+		if err := json.NewEncoder(w).Encode(body); err != nil {
+			t.Error(err)
+		}
+	}
+	var body map[string]any
+	if r.Method != http.MethodGet {
+		if !f.writable.Load() {
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+		if r.Method != http.MethodDelete {
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	if body["dst_port"] == refusedPort {
+		reply(http.StatusBadRequest, "error", "api.err.Refused", []any{})
+		return
+	}
+	if r.Method == http.MethodPost {
+		f.add(body)
+		reply(http.StatusOK, "ok", "", []any{body})
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	index := slices.IndexFunc(f.forwards, func(forward map[string]any) bool { return forward["_id"] == id })
+	switch {
+	case r.Method == http.MethodGet && id == "":
+		reply(http.StatusOK, "ok", "", f.forwards)
+	case index >= 0 && r.Method == http.MethodPut:
+		f.forwards[index] = body
+		reply(http.StatusOK, "ok", "", []any{body})
+	case index >= 0 && r.Method == http.MethodDelete:
+		f.forwards = slices.Delete(f.forwards, index, index+1)
+		reply(http.StatusOK, "ok", "", []any{})
+	default:
+		reply(http.StatusNotFound, "error", "api.err.IdInvalid", []any{})
+	}
 }
 
 func newFakeConsole(t *testing.T) *fakeConsole {
@@ -155,9 +249,9 @@ func newFakeConsole(t *testing.T) *fakeConsole {
 	page := func(items ...map[string]string) map[string]any {
 		return map[string]any{"data": items, "totalCount": len(items)}
 	}
-	forward := func(id, name, ip string) map[string]any {
+	forward := func(name, ip string) map[string]any {
 		return map[string]any{
-			"_id": id, "name": name, "enabled": true, "proto": "tcp",
+			"name": name, "enabled": true, "proto": "tcp",
 			"dst_port": "25565", "fwd": ip, "fwd_port": "25565", "pfwd_interface": "wan",
 		}
 	}
@@ -170,26 +264,20 @@ func newFakeConsole(t *testing.T) *fakeConsole {
 			map[string]string{"id": "zone-1", "name": "Dmz"},
 			map[string]string{"id": "zone-2", "name": "IoT"},
 		),
-		"/proxy/network/api/s/default/rest/portforward": map[string]any{
-			"meta": map[string]string{"rc": "ok"},
-			"data": []any{
-				forward("f1", "live", "10.50.0.10"),
-				forward("f2", "stale", "10.50.0.38"),
-				forward("f3", "elsewhere", "192.168.1.5"),
-			},
-		},
 	}
 
 	fake := &fakeConsole{}
+	fake.add(forward("live", "10.50.0.10"))
+	fake.add(forward("stale", "10.50.0.38"))
+	fake.add(forward("elsewhere", "192.168.1.5"))
 	fake.Server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet {
-			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
-		}
 		switch body, ok := responses[r.URL.Path]; {
 		case fake.down.Load():
 			w.WriteHeader(http.StatusBadGateway)
 		case r.Header.Get("X-Api-Key") != goodKey:
 			w.WriteHeader(http.StatusUnauthorized)
+		case strings.HasPrefix(r.URL.Path, forwardsPath):
+			fake.serveForwards(t, w, r)
 		case !ok:
 			w.WriteHeader(http.StatusNotFound)
 		default:
@@ -229,6 +317,11 @@ func create(t *testing.T, obj client.Object) {
 	t.Cleanup(func() {
 		if err := k8s.Delete(context.Background(), obj); client.IgnoreNotFound(err) != nil {
 			t.Error(err)
+		}
+		// A PortForward waits for its Console to remove the forward, so the
+		// Console must not be deleted before it is gone.
+		if _, ok := obj.(*unifiv1alpha1.PortForward); ok {
+			eventually(t, "cleaning up "+obj.GetName(), func() bool { return isGone(t, obj.GetName()) })
 		}
 	})
 }

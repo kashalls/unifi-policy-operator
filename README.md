@@ -2,9 +2,9 @@
 
 Manage UniFi port forwards and firewall policies from Kubernetes.
 
-> **Status: early development.** The operator only observes today: it never writes to UniFi. `Console`
-> connects and reports stale port forwards, and `PortForward` reports what it would change. Parts of
-> this document marked _planned_ describe the design, not the code.
+> **Status: early development.** `Console` and `PortForward` work. The operator only reports what it
+> would change until you set `mode: Enforce` on the `Console`. Parts of this document marked _planned_
+> describe the design, not the code.
 
 The network stays yours, and the cluster gets control of a slice you define.
 
@@ -14,7 +14,7 @@ A UniFi console often does two jobs: it runs the home internet, and it serves a 
 
 Managed by hand, those settings outlive the services they were made for. A forward to a deleted Service stays enabled, and whichever Service gets that IP next is exposed to the internet.
 
-The operator is designed to tie each port forward to its Service. When the Service goes away, so does the forward.
+The operator ties each port forward to its Service. When the Service goes away, so does the forward.
 
 ## Principles
 
@@ -27,11 +27,11 @@ The operator is designed to tie each port forward to its Service. When the Servi
 
 All kinds are in the `unifi.ok8.sh` API group.
 
-| Kind             | Scope      | UniFi API           | Status    |
-| ---------------- | ---------- | ------------------- | --------- |
-| `Console`        | Cluster    | Both                | Read-only |
-| `PortForward`    | Namespaced | Older, undocumented | Observes  |
-| `FirewallPolicy` | Namespaced | Official            | Planned   |
+| Kind             | Scope      | UniFi API           | Status  |
+| ---------------- | ---------- | ------------------- | ------- |
+| `Console`        | Cluster    | Both                | Works   |
+| `PortForward`    | Namespaced | Older, undocumented | Works   |
+| `FirewallPolicy` | Namespaced | Official            | Planned |
 
 Not in scope: networks, Wi-Fi, devices, DNS (use ExternalDNS), the legacy non-zone firewall, and the UniFi cloud connector.
 
@@ -49,6 +49,7 @@ metadata:
 spec:
   url: https://192.168.1.1
   insecureSkipTLSVerify: true
+  mode: Observe
   clusterID: homelab
   credentialsSecretRef:
     name: unifi
@@ -68,7 +69,8 @@ spec:
 ```
 
 - `insecureSkipTLSVerify`: consoles ship with a self-signed certificate, so most need this. Anyone who can intercept the connection can then read the API key. Leave it out if your console has a trusted certificate.
-- `clusterID`: must be unique among clusters sharing a console, because it is part of the ownership marker.
+- `mode`: `Observe` (default) reports planned changes in status and never writes to the console. `Enforce` makes them. Before you switch, check that every planned change is one you want, and that `StaleForwards` lists no leftovers you want to keep.
+- `clusterID`: must be unique among clusters sharing a console, because it is part of the ownership marker. In `Enforce` mode, two clusters with the same ID remove each other's forwards. If you change it, the operator no longer recognizes the forwards it made under the old one.
 - `credentialsSecretRef`: a Secret in the operator's namespace holding a local UniFi API key, under `apiKey` unless `key` says otherwise. The operator gets only the Secret named here and never lists or watches others. It cannot read Secrets in other namespaces, so a `Console` cannot be used to send one to a URL of its choosing. A changed key is picked up within five minutes. Username and password login is not supported.
 - `sites`: a console can have several. Sites that are not listed are off limits. Names must match UniFi exactly, and a name used twice is an error.
 - `namespaces`: a label selector for the namespaces that may use the site. None may if it is left out, and `{}` allows all of them.
@@ -79,7 +81,6 @@ spec:
 
 These fields are planned, and will arrive with the kinds that use them:
 
-- `mode`: `Observe` (default) will report planned changes in status without making them, and `Enforce` will apply them.
 - `destinations` and `ports` on a zone pair.
 
 The status reports what was found:
@@ -90,8 +91,6 @@ The status reports what was found:
 | `StaleForwards` | At least one was found        | None were found                                                                                       | The console could not be read |
 
 ### PortForward
-
-This only observes for now: it checks the request and reports the planned change in status.
 
 ```yaml
 apiVersion: unifi.ok8.sh/v1alpha1
@@ -123,10 +122,10 @@ NAMESPACE   NAME        PROTOCOL   PORT    TARGET             ACCEPTED   PLAN   
 games       minecraft   TCP        25565   10.50.0.10:25565   Accepted   Create   5s
 ```
 
-| Condition    | True                                                                | False                                                                                                | Unknown                       |
-| ------------ | ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- | ----------------------------- |
-| `Accepted`   | The request is allowed, its target exists, and the WAN port is free | See the reason: `ConsoleNotFound`, `SiteNotFound`, `NotAllowed`, `TargetNotFound` or `Conflict`      |                               |
-| `Programmed` | The console matches the request                                     | `ObserveOnly` with the planned change in the message, or `NotAccepted` if there is nothing to change | The console could not be read |
+| Condition    | True                                                                | False                                                                                           | Unknown                       |
+| ------------ | ------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- | ----------------------------- |
+| `Accepted`   | The request is allowed, its target exists, and the WAN port is free | See the reason: `ConsoleNotFound`, `SiteNotFound`, `NotAllowed`, `TargetNotFound` or `Conflict` |                               |
+| `Programmed` | The console matches the request                                     | `ObserveOnly` with the planned change, `ProgrammingFailed` with the error, or `NotAccepted`     | The console could not be read |
 
 ### FirewallPolicy (planned)
 
@@ -158,7 +157,7 @@ For both kinds, `site` is optional when the console lists only one, and `console
 
 ### PortForward lifecycle
 
-Today these actions are only reported, as `status.plannedAction`. Finalizers are planned.
+In `Observe` mode, these actions are only reported, as `status.plannedAction`.
 
 | Event                              | Action                                          |
 | ---------------------------------- | ----------------------------------------------- |
@@ -168,9 +167,14 @@ Today these actions are only reported, as `status.plannedAction`. Finalizers are
 | Service returns                    | Recreate the forward                            |
 | Request is no longer allowed       | Remove the forward, set `NotAllowed`            |
 | `PortForward` is deleted           | Remove the forward, then release the finalizer  |
+| Console refuses a change           | Retry every minute, set `ProgrammingFailed`     |
 | Console is unreachable             | Change nothing, retry, set `ConsoleUnreachable` |
 
-While the console is unreachable, existing forwards stay active and deletions wait on the finalizer.
+While the console is unreachable, existing forwards stay active and deletions wait on the finalizer. The same goes for a `PortForward` whose `Console` or site entry is gone, because the operator can no longer remove its forward. So delete the `PortForward`s before the `Console` or the operator. To give up on one that is stuck, remove its forward in UniFi and then its finalizer.
+
+In `Observe` mode, a deleted `PortForward` goes away at once and its forward stays on the console, listed in `staleForwards`.
+
+An update changes only the name, state, protocol, ports, target and WAN of a forward. Other settings, such as a source restriction added in UniFi, are kept.
 
 ### Ownership
 
@@ -182,7 +186,11 @@ k8s:<clusterID>/<namespace>/<name>
 
 The marker survives a cluster rebuild, which status does not.
 
-_Planned:_ at startup and on a regular interval, the operator will compare marked objects with the existing resources, revert drift and remove orphans, but only for its own `clusterID`.
+Every five minutes, and whenever something changes, the operator compares marked forwards with the `PortForward`s in the cluster. In `Enforce` mode it reverts drift, and it removes forwards that have no `PortForward`, but only those with its own `clusterID`. Just before each update or removal it reads the forward again, and leaves it alone if it was renamed.
+
+To hand an existing forward over to the operator, rename it to its marker. To take one back, delete the `PortForward` in `Observe` mode, then rename the forward.
+
+After a cluster rebuild, `Enforce` mode removes forwards until their `PortForward` and Service are back. To avoid that, start with `Observe`.
 
 UniFi generates an `Allow Port Forward <name>` firewall policy for each forward. The operator ignores these and any other system or derived policy.
 
@@ -200,7 +208,7 @@ The UniFi API reorders a zone pair by replacing the full list, and its spec show
 
 ### Stale forwards
 
-`Console` status lists port forwards that the operator did not create, that point into `portForwards.targets`, and whose IP no `LoadBalancer` Service holds. It checks every five minutes and never changes them.
+`Console` status lists port forwards that the operator did not create, that point into `portForwards.targets`, and whose IP no `LoadBalancer` Service holds. It checks every five minutes and never changes them. The list also has forwards with this cluster's marker but no `PortForward`, which `Enforce` mode removes.
 
 It compares IPs only, not ports. If another Service has already taken over the IP, the forward no longer counts as stale.
 
@@ -217,13 +225,12 @@ It compares IPs only, not ports. If another Service has already taken over the I
 Based on the [UniFi Network 11.1.65 OpenAPI spec](https://developer.ui.com/network/v11.1.65/openapi.json):
 
 - **Firewall policies:** create, read, update, delete and ordering are all available.
-- **Port forwards:** there are no endpoints, so `PortForward` depends on the older undocumented API (`/proxy/network/api/s/<site>/rest/portforward`). A UniFi update could break it. For now the operator only reads from it. Create, read, update and delete were tested by hand with an API key on Network 11.1.67, using a disabled forward named with the ownership marker.
+- **Port forwards:** there are no endpoints, so `PortForward` depends on the older undocumented API (`/proxy/network/api/s/<site>/rest/portforward`). A UniFi update could break it. Create, read, update and delete were tested by hand with an API key on Network 11.1.67, using a disabled forward named with the ownership marker.
 
 Both sit behind a small internal client interface so that an API change stays contained.
 
 ## Open questions
 
-- [ ] Does a partial `PUT` to a port forward keep the fields it leaves out? If not, updates must send the whole object.
 - [ ] How should a `PortForward` choose a WAN other than the primary? The API takes a `pfwd_interface` value.
 - [ ] How does UniFi assign a zone to a BGP address outside every UniFi network?
 - [ ] Where does UniFi place a newly created policy in the order?
@@ -233,7 +240,7 @@ Both sit behind a small internal client interface so that an API change stays co
 
 - [x] **`Console`, read-only:** connect, resolve sites and zones, and report stale forwards.
 - [x] **`PortForward` in `Observe` mode:** resolve targets, check the allowlist, and report planned changes.
-- [ ] **`PortForward` in `Enforce` mode:** writes, finalizers, drift correction and orphan cleanup.
+- [x] **`PortForward` in `Enforce` mode:** writes, finalizers, drift correction and orphan cleanup.
 - [ ] **`FirewallPolicy`:** the same engine, plus ordering.
 
 Later, if needed: cross-namespace targets through `ReferenceGrant`, and `ACLRule`, which the official API already supports.

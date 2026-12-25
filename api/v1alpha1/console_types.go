@@ -8,8 +8,8 @@ const (
 	// ConditionReady is True when the console is reachable and every site and
 	// zone named in the spec exists on it.
 	ConditionReady = "Ready"
-	// ConditionStaleForwards is True when at least one port forward points at a
-	// LoadBalancer IP that no Service holds.
+	// ConditionStaleForwards is True when at least one port forward has nothing
+	// in the cluster behind it.
 	ConditionStaleForwards = "StaleForwards"
 )
 
@@ -33,6 +33,17 @@ const (
 	ReasonNotChecked = "NotChecked"
 )
 
+// Mode is what the operator does with the changes it plans.
+// +kubebuilder:validation:Enum=Observe;Enforce
+type Mode string
+
+const (
+	// ModeObserve reports planned changes without making them.
+	ModeObserve Mode = "Observe"
+	// ModeEnforce makes the planned changes.
+	ModeEnforce Mode = "Enforce"
+)
+
 // ConsoleSpec defines the connection to a UniFi console and what the cluster
 // may do on each of its sites.
 type ConsoleSpec struct {
@@ -45,8 +56,14 @@ type ConsoleSpec struct {
 	// +optional
 	InsecureSkipTLSVerify bool `json:"insecureSkipTLSVerify,omitempty"`
 
+	// Mode is Observe to only report planned changes, or Enforce to make them.
+	// +kubebuilder:default=Observe
+	// +optional
+	Mode Mode `json:"mode,omitempty"`
+
 	// ClusterID identifies this cluster in the names of the objects it creates.
-	// It must be unique among the clusters that share the console.
+	// It must be unique among the clusters that share the console: in Enforce
+	// mode, two clusters with the same ID remove each other's objects.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=63
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
@@ -187,8 +204,9 @@ type SiteStatus struct {
 	// +optional
 	Zones []ZoneStatus `json:"zones,omitempty"`
 
-	// StaleForwards lists port forwards that the operator did not create, that
-	// point into the allowed targets, and whose IP no LoadBalancer Service holds.
+	// StaleForwards lists port forwards that nothing in the cluster uses. Either
+	// the operator did not create them, and they point into the allowed targets at
+	// an IP that no LoadBalancer Service holds, or their PortForward is gone.
 	// +listType=map
 	// +listMapKey=id
 	// +optional
@@ -231,6 +249,7 @@ type ForwardStatus struct {
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:scope=Cluster
 // +kubebuilder:printcolumn:name="URL",type=string,JSONPath=`.spec.url`
+// +kubebuilder:printcolumn:name="Mode",type=string,JSONPath=`.spec.mode`
 // +kubebuilder:printcolumn:name="Version",type=string,JSONPath=`.status.networkVersion`
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`
 // +kubebuilder:printcolumn:name="Stale",type=string,JSONPath=`.status.conditions[?(@.type=="StaleForwards")].status`

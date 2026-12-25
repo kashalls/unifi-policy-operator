@@ -24,10 +24,18 @@ rules:
   - unifi.ok8.sh
   resources:
   - consoles
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - unifi.ok8.sh
+  resources:
   - portforwards
   verbs:
   - get
   - list
+  - patch
   - watch
 - apiGroups:
   - unifi.ok8.sh

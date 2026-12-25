@@ -18,6 +18,9 @@ spec:
     - jsonPath: .spec.url
       name: URL
       type: string
+    - jsonPath: .spec.mode
+      name: Mode
+      type: string
     - jsonPath: .status.networkVersion
       name: Version
       type: string
@@ -60,7 +63,8 @@ spec:
               clusterID:
                 description: |-
                   ClusterID identifies this cluster in the names of the objects it creates.
-                  It must be unique among the clusters that share the console.
+                  It must be unique among the clusters that share the console: in Enforce
+                  mode, two clusters with the same ID remove each other's objects.
                 maxLength: 63
                 minLength: 1
                 pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
@@ -87,6 +91,14 @@ spec:
                   InsecureSkipTLSVerify disables verification of the console's certificate.
                   Anyone able to intercept the connection can then read the API key.
                 type: boolean
+              mode:
+                default: Observe
+                description: Mode is Observe to only report planned changes, or Enforce
+                  to make them.
+                enum:
+                - Observe
+                - Enforce
+                type: string
               sites:
                 description: Sites lists the sites the cluster may use. Other sites
                   are off limits.
@@ -331,8 +343,9 @@ spec:
                       type: string
                     staleForwards:
                       description: |-
-                        StaleForwards lists port forwards that the operator did not create, that
-                        point into the allowed targets, and whose IP no LoadBalancer Service holds.
+                        StaleForwards lists port forwards that nothing in the cluster uses. Either
+                        the operator did not create them, and they point into the allowed targets at
+                        an IP that no LoadBalancer Service holds, or their PortForward is gone.
                       items:
                         description: ForwardStatus describes a port forward found
                           on the console.

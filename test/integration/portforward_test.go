@@ -1,6 +1,7 @@
 package integration
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -9,6 +10,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	unifiv1alpha1 "github.com/kashalls/unifi-policy-operator/api/v1alpha1"
@@ -107,6 +109,12 @@ func TestPortForwardFollowsNamespaceLabels(t *testing.T) {
 	if err := k8s.Patch(t.Context(), labeled, client.MergeFrom(namespace)); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		unlabel := client.RawPatch(types.MergePatchType, []byte(`{"metadata":{"labels":{"forwards":null}}}`))
+		if err := k8s.Patch(context.Background(), namespace, unlabel); err != nil {
+			t.Error(err)
+		}
+	})
 	waitForForward(t, "labels", unifiv1alpha1.ConditionAccepted, unifiv1alpha1.ReasonAccepted)
 }
 

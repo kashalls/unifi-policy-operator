@@ -1,7 +1,9 @@
-// Package unifi is a read-only client for a local UniFi Network console.
+// Package unifi is a client for a local UniFi Network console. It can change port
+// forwards and only reads the rest.
 package unifi
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -27,6 +29,9 @@ const (
 // ErrUnauthorized means the console rejected the API key.
 var ErrUnauthorized = errors.New("console rejected the API key")
 
+// ErrNotOwned means a port forward no longer has the expected name.
+var ErrNotOwned = errors.New("port forward was renamed or replaced")
+
 // Site is a UniFi site.
 type Site struct {
 	ID   string `json:"id"`
@@ -43,7 +48,7 @@ type Zone struct {
 
 // PortForward is a port forward, as the undocumented API returns it.
 type PortForward struct {
-	ID            string `json:"_id"`
+	ID            string `json:"_id,omitempty"`
 	Name          string `json:"name"`
 	Enabled       bool   `json:"enabled"`
 	Protocol      string `json:"proto"`
@@ -93,7 +98,7 @@ func (c *Client) Version(ctx context.Context) (string, error) {
 	var info struct {
 		ApplicationVersion string `json:"applicationVersion"`
 	}
-	if err := c.get(ctx, integrationPath+"/info", nil, &info); err != nil {
+	if err := c.do(ctx, http.MethodGet, integrationPath+"/info", nil, &info); err != nil {
 		return "", err
 	}
 	return info.ApplicationVersion, nil
@@ -111,21 +116,110 @@ func (c *Client) Zones(ctx context.Context, site Site) ([]Zone, error) {
 
 // PortForwards lists the port forwards of a site through the undocumented API.
 func (c *Client) PortForwards(ctx context.Context, site Site) ([]PortForward, error) {
-	var body struct {
-		Meta struct {
-			Code    string `json:"rc"`
-			Message string `json:"msg"`
-		} `json:"meta"`
-		Data []PortForward `json:"data"`
+	return legacy[PortForward](ctx, c, http.MethodGet, portForwardPath(site, ""), nil)
+}
+
+// CreatePortForward creates a port forward.
+func (c *Client) CreatePortForward(ctx context.Context, site Site, forward PortForward) error {
+	body := struct {
+		PortForward
+		Source string `json:"src"`
+	}{forward, "any"}
+	_, err := legacy[json.RawMessage](ctx, c, http.MethodPost, portForwardPath(site, ""), body)
+	return err
+}
+
+// UpdatePortForward changes the port forward with the ID and name of forward. It
+// sends back everything else as it was read, because it is not documented whether
+// the API keeps fields that are left out.
+func (c *Client) UpdatePortForward(ctx context.Context, site Site, forward PortForward) error {
+	body, err := c.ownedPortForward(ctx, site, forward)
+	if err != nil {
+		return err
 	}
-	path := legacyPath + "/s/" + url.PathEscape(site.InternalReference) + "/rest/portforward"
-	if err := c.get(ctx, path, nil, &body); err != nil {
+	if body == nil {
+		return fmt.Errorf("unifi: updating %q: %w", forward.Name, ErrNotOwned)
+	}
+	changes, err := json.Marshal(forward)
+	if err != nil {
+		return fmt.Errorf("unifi: %w", err)
+	}
+	if err := json.Unmarshal(changes, &body); err != nil {
+		return fmt.Errorf("unifi: %w", err)
+	}
+	_, err = legacy[json.RawMessage](ctx, c, http.MethodPut, portForwardPath(site, forward.ID), body)
+	return err
+}
+
+// DeletePortForward deletes the port forward with the ID and name of forward. It
+// is not an error if there is none with that ID.
+func (c *Client) DeletePortForward(ctx context.Context, site Site, forward PortForward) error {
+	body, err := c.ownedPortForward(ctx, site, forward)
+	if err != nil || body == nil {
+		return err
+	}
+	_, err = legacy[json.RawMessage](ctx, c, http.MethodDelete, portForwardPath(site, forward.ID), nil)
+	return err
+}
+
+// ownedPortForward reads a port forward again right before a write, so that one
+// which was renamed in the meantime is left alone. It returns nil if there is none.
+func (c *Client) ownedPortForward(
+	ctx context.Context, site Site, forward PortForward,
+) (map[string]json.RawMessage, error) {
+	items, err := legacy[json.RawMessage](ctx, c, http.MethodGet, portForwardPath(site, ""), nil)
+	if err != nil {
 		return nil, err
 	}
-	if body.Meta.Code != "ok" {
-		return nil, fmt.Errorf("unifi: GET %s: result %q: %s", path, body.Meta.Code, body.Meta.Message)
+	for _, item := range items {
+		var current PortForward
+		if err := json.Unmarshal(item, &current); err != nil {
+			return nil, fmt.Errorf("unifi: decoding a port forward: %w", err)
+		}
+		if current.ID != forward.ID {
+			continue
+		}
+		if current.Name != forward.Name {
+			return nil, fmt.Errorf("unifi: %q is now %q: %w", forward.Name, current.Name, ErrNotOwned)
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(item, &fields); err != nil {
+			return nil, fmt.Errorf("unifi: decoding a port forward: %w", err)
+		}
+		return fields, nil
 	}
-	return body.Data, nil
+	return nil, nil
+}
+
+func portForwardPath(site Site, id string) string {
+	path := legacyPath + "/s/" + url.PathEscape(site.InternalReference) + "/rest/portforward"
+	if id != "" {
+		path += "/" + url.PathEscape(id)
+	}
+	return path
+}
+
+// legacyMeta is the result that the undocumented API puts in every response.
+type legacyMeta struct {
+	Meta struct {
+		Code    string `json:"rc"`
+		Message string `json:"msg"`
+	} `json:"meta"`
+}
+
+// legacy sends a request to the undocumented API.
+func legacy[T any](ctx context.Context, c *Client, method, path string, body any) ([]T, error) {
+	var result struct {
+		legacyMeta
+		Data []T `json:"data"`
+	}
+	if err := c.do(ctx, method, path, body, &result); err != nil {
+		return nil, err
+	}
+	if result.Meta.Code != "ok" {
+		return nil, fmt.Errorf("unifi: %s %s: result %q: %s", method, path, result.Meta.Code, result.Meta.Message)
+	}
+	return result.Data, nil
 }
 
 func list[T any](ctx context.Context, c *Client, path string) ([]T, error) {
@@ -139,7 +233,7 @@ func list[T any](ctx context.Context, c *Client, path string) ([]T, error) {
 			"offset": {strconv.Itoa(len(items))},
 			"limit":  {strconv.Itoa(pageSize)},
 		}
-		if err := c.get(ctx, path, query, &page); err != nil {
+		if err := c.do(ctx, http.MethodGet, path+"?"+query.Encode(), nil, &page); err != nil {
 			return nil, err
 		}
 		items = append(items, page.Data...)
@@ -149,14 +243,21 @@ func list[T any](ctx context.Context, c *Client, path string) ([]T, error) {
 	}
 }
 
-func (c *Client) get(ctx context.Context, path string, query url.Values, dest any) error {
-	target := c.baseURL + path
-	if len(query) > 0 {
-		target += "?" + query.Encode()
+func (c *Client) do(ctx context.Context, method, path string, body, dest any) error {
+	var payload io.Reader
+	if body != nil {
+		encoded, err := json.Marshal(body)
+		if err != nil {
+			return fmt.Errorf("unifi: %w", err)
+		}
+		payload = bytes.NewReader(encoded)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, payload)
 	if err != nil {
 		return fmt.Errorf("unifi: %w", err)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
 	}
 	req.Header.Set("X-Api-Key", c.apiKey)
 	req.Header.Set("Accept", "application/json")
@@ -167,16 +268,21 @@ func (c *Client) get(ctx context.Context, path string, query url.Values, dest an
 	}
 	defer resp.Body.Close() //nolint:errcheck // nothing to do about a failed close after a read
 
+	content := io.LimitReader(resp.Body, maxResponseBytes)
 	switch resp.StatusCode {
 	case http.StatusOK:
 	case http.StatusUnauthorized, http.StatusForbidden:
-		return fmt.Errorf("unifi: GET %s: %w (HTTP %d)", path, ErrUnauthorized, resp.StatusCode)
+		return fmt.Errorf("unifi: %s %s: %w (HTTP %d)", method, path, ErrUnauthorized, resp.StatusCode)
 	default:
-		return fmt.Errorf("unifi: GET %s: unexpected HTTP %d", path, resp.StatusCode)
+		var result legacyMeta
+		if json.NewDecoder(content).Decode(&result) == nil && result.Meta.Message != "" {
+			return fmt.Errorf("unifi: %s %s: HTTP %d: %s", method, path, resp.StatusCode, result.Meta.Message)
+		}
+		return fmt.Errorf("unifi: %s %s: unexpected HTTP %d", method, path, resp.StatusCode)
 	}
 
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxResponseBytes)).Decode(dest); err != nil {
-		return fmt.Errorf("unifi: GET %s: decoding response: %w", path, err)
+	if err := json.NewDecoder(content).Decode(dest); err != nil {
+		return fmt.Errorf("unifi: %s %s: decoding response: %w", method, path, err)
 	}
 	return nil
 }

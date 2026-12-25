@@ -210,7 +210,7 @@ spec:
                 format: int64
                 type: integer
               plannedAction:
-                description: PlannedAction is the change that the operator would make
+                description: PlannedAction is the change that is still to be made
                   on the console.
                 enum:
                 - None

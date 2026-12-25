@@ -19,13 +19,14 @@ func TestStaleForwards(t *testing.T) {
 		"no Service holds the IP":     {forward: unifi.PortForward{Name: "a", TargetAddress: "10.50.0.11"}, want: true},
 		"outside the targets":         {forward: unifi.PortForward{Name: "a", TargetAddress: "10.60.0.11"}},
 		"created by this cluster":     {forward: unifi.PortForward{Name: "k8s:lab/ns/a", TargetAddress: "10.50.0.11"}},
+		"leftover of this cluster":    {forward: unifi.PortForward{ID: "left", Name: "k8s:lab/ns/a"}, want: true},
 		"created by another cluster":  {forward: unifi.PortForward{Name: "k8s:lab2/ns/a", TargetAddress: "10.50.0.11"}, want: true},
 		"target is not an IP address": {forward: unifi.PortForward{Name: "a", TargetAddress: ""}},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			// Host bits are set on purpose: the CRD's cidr format accepts them.
-			got, err := staleForwards([]unifi.PortForward{tt.forward}, "lab", []string{"10.50.0.1/24"}, serviceIPs)
+			got, err := staleForwards([]unifi.PortForward{tt.forward}, []unifi.PortForward{{ID: "left", Name: "k8s:lab/ns/a"}}, "lab", []string{"10.50.0.1/24"}, serviceIPs)
 			if err != nil {
 				t.Fatal(err)
 			}
