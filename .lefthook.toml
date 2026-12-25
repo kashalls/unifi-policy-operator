@@ -1,0 +1,28 @@
+[[remotes]]
+git_url = "https://github.com/home-operations/.github"
+ref = "main"
+configs = ["lefthook.common.toml"]
+
+# Regenerate the chart's committed README + values.schema.json whenever their inputs
+# change, and stage them. CI's helm-docs-check is the backstop.
+[pre-commit.commands.helm-docs]
+glob = [
+  "charts/unifi-policy-operator/Chart.yaml",
+  "charts/unifi-policy-operator/values.yaml",
+  "charts/unifi-policy-operator/README.md.gotmpl",
+]
+run = "mise run helm-docs && git add charts/unifi-policy-operator/README.md charts/unifi-policy-operator/values.schema.json"
+
+# The generated chart README/schema are .prettierignore'd; exclude them from the
+# shared formatters too (oxfmt exits non-zero when every input is ignored).
+[pre-commit.commands.format-markdown]
+exclude = ["charts/unifi-policy-operator/README.md"]
+
+[pre-commit.commands.format-json]
+exclude = ["charts/unifi-policy-operator/values.schema.json"]
+
+[pre-commit.commands.format-yaml]
+exclude = [
+  "config/crd/bases/**",
+  "config/rbac/role.yaml",
+]

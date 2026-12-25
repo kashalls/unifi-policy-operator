@@ -1,0 +1,178 @@
+---
+# Default values for unifi-policy-operator.
+
+# -- Number of controller replicas (only one is active at a time via leader election).
+replicaCount: 1
+
+# -- Number of old ReplicaSets to retain for rollback.
+revisionHistoryLimit: 10
+
+image:
+  # -- Image repository.
+  repository: ghcr.io/kashalls/unifi-policy-operator
+  # -- Image pull policy.
+  pullPolicy: IfNotPresent
+  # -- Overrides the image tag; defaults to the chart appVersion.
+  tag: ""
+  # Pins the image by digest (sha256:…). When set it takes precedence over tag;
+  # the release pipeline fills it with the published image's digest.
+
+  # -- Pin the image by digest (sha256:…); when set, overrides the tag.
+  digest: ""
+
+# -- Image pull secrets for private registries.
+imagePullSecrets: []
+# - name: my-registry-secret
+
+# -- Override the chart name used in resource names.
+nameOverride: ""
+# -- Override the full release name.
+fullnameOverride: ""
+
+serviceAccount:
+  # -- Create a ServiceAccount.
+  create: true
+  # -- Automount the API token (on by default: the controller talks to the cluster API).
+  automount: true
+  # -- Annotations for the ServiceAccount (e.g. workload-identity bindings).
+  annotations: {}
+  # -- ServiceAccount name; generated from the release name if empty.
+  name: ""
+
+# -- Annotations added to the Deployment (e.g. for reloader).
+deploymentAnnotations: {}
+
+# -- Annotations added to the pod.
+podAnnotations: {}
+# -- Labels added to the pod.
+podLabels: {}
+
+# -- Pod-level securityContext (runs as non-root uid/gid 65532).
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  # Required by the PodSecurity "restricted" profile (org chart standard).
+  seccompProfile:
+    type: RuntimeDefault
+
+# -- Extra environment variables passed to the container.
+env: []
+# - name: FOO
+#   value: bar
+
+# -- Container securityContext (no privilege escalation, read-only root filesystem, drops ALL capabilities).
+securityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+      - ALL
+  readOnlyRootFilesystem: true
+  runAsNonRoot: true
+  runAsUser: 65532
+
+# -- Pod resource requests/limits.
+resources: {}
+# limits:
+#   cpu: 500m
+#   memory: 128Mi
+# requests:
+#   cpu: 10m
+#   memory: 64Mi
+
+# -- Liveness probe.
+livenessProbe:
+  httpGet:
+    path: /healthz
+    port: metrics
+  initialDelaySeconds: 15
+  periodSeconds: 20
+
+# -- Readiness probe.
+readinessProbe:
+  httpGet:
+    path: /readyz
+    port: metrics
+  initialDelaySeconds: 5
+  periodSeconds: 10
+
+# -- Additional volumes on the Deployment.
+volumes: []
+# - name: foo
+#   secret:
+#     secretName: mysecret
+
+# -- Additional volume mounts on the container.
+volumeMounts: []
+# - name: foo
+#   mountPath: /etc/foo
+#   readOnly: true
+
+# -- Priority class name for pod scheduling.
+priorityClassName: ""
+
+# -- Node selector for pod scheduling.
+nodeSelector: {}
+
+# -- Tolerations for pod scheduling.
+tolerations: []
+
+# -- Affinity rules for pod scheduling.
+affinity: {}
+
+# Controller runtime configuration.
+controller:
+  # @schema
+  # type: string
+  # enum: [debug, info, warn, error]
+  # @schema
+  # -- Controller log level.
+  logLevel: info
+
+  # @schema
+  # type: string
+  # enum: [logfmt, json]
+  # @schema
+  # -- Controller log output format.
+  logFormat: logfmt
+
+  leaderElection:
+    # -- Enable leader election (recommended; only one controller is active at a time).
+    enabled: true
+
+  metrics:
+    # -- Operational port: /metrics plus the /healthz and /readyz probes (plain HTTP;
+    # always on — restrict with a NetworkPolicy rather than disabling).
+    port: 8081
+    # -- Annotations for the metrics Service.
+    annotations: {}
+
+rbac:
+  # -- Create the RBAC resources that the controller needs.
+  create: true
+  # -- Annotations for the RBAC resources.
+  annotations: {}
+
+monitoring:
+  serviceMonitor:
+    # -- Create a Prometheus Operator ServiceMonitor (requires its CRDs).
+    enabled: false
+    # -- Scrape interval.
+    interval: 30s
+    # -- Scrape timeout.
+    scrapeTimeout: 10s
+    # -- Metrics path.
+    path: /metrics
+    # -- ServiceMonitor labels.
+    labels: {}
+    # -- ServiceMonitor annotations.
+    annotations: {}
+    # -- Prometheus metric relabelings.
+    metricRelabelings: []
+    # -- Prometheus relabelings (applied before scraping).
+    relabelings: []
+    # -- Target labels to copy from the Service.
+    targetLabels: []
+    # -- Pod target labels to copy from pods.
+    podTargetLabels: []

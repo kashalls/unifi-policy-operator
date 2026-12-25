@@ -1,0 +1,40 @@
+suite: deployment
+templates:
+  - deployment.tpl
+tests:
+  # The tag floats with the release-please-stamped appVersion; assert the
+  # repo:semver shape rather than a hardcoded version.
+  - it: should default the image tag to the chart appVersion
+    asserts:
+      - isKind:
+          of: Deployment
+      - matchRegex:
+          path: spec.template.spec.containers[0].image
+          pattern: ^ghcr\.io/kashalls/unifi-policy-operator:\d+\.\d+\.\d+$
+
+  - it: should pin the image by digest when set, overriding the tag
+    set:
+      image.tag: "1.2.3"
+      image.digest: "sha256:abc123"
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: ghcr.io/kashalls/unifi-policy-operator@sha256:abc123
+
+  # The operator looks for credentials Secrets in this namespace.
+  - it: should tell the controller its namespace
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: CONTROLLER_NAMESPACE
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.namespace
+
+  - it: should omit volumes by default
+    asserts:
+      - notExists:
+          path: spec.template.spec.volumes
+      - notExists:
+          path: spec.template.spec.containers[0].volumeMounts

@@ -1,0 +1,33 @@
+suite: rbac
+templates:
+  - rbac.tpl
+tests:
+  - it: should not read Secrets cluster-wide
+    documentSelector:
+      path: kind
+      value: ClusterRole
+    asserts:
+      - notContains:
+          path: rules
+          any: true
+          content:
+            resources: [secrets]
+
+  - it: should read Secrets in the release namespace
+    documentSelector:
+      path: kind
+      value: Role
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: [secrets]
+            verbs: [get, list, watch]
+
+  - it: should render nothing when disabled
+    set:
+      rbac.create: false
+    asserts:
+      - hasDocuments:
+          count: 0
