@@ -14,6 +14,7 @@ rules:
 - apiGroups:
   - ""
   resources:
+  - namespaces
   - services
   verbs:
   - get
@@ -23,6 +24,7 @@ rules:
   - unifi.ok8.sh
   resources:
   - consoles
+  - portforwards
   verbs:
   - get
   - list
@@ -31,6 +33,7 @@ rules:
   - unifi.ok8.sh
   resources:
   - consoles/status
+  - portforwards/status
   verbs:
   - get
   - patch

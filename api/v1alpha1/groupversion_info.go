@@ -24,6 +24,8 @@ func addKnownTypes(scheme *runtime.Scheme) error {
 	scheme.AddKnownTypes(GroupVersion,
 		&Console{},
 		&ConsoleList{},
+		&PortForward{},
+		&PortForwardList{},
 	)
 	metav1.AddToGroupVersion(scheme, GroupVersion)
 	return nil

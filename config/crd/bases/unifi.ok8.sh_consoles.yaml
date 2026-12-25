@@ -98,9 +98,93 @@ spec:
                       description: Allow lists what the cluster may do on the site.
                         Nothing is allowed by default.
                       properties:
+                        namespaces:
+                          description: |-
+                            Namespaces selects the namespaces whose resources may use the site. None
+                            may if it is left out, and an empty selector allows all of them.
+                          properties:
+                            matchExpressions:
+                              description: matchExpressions is a list of label selector
+                                requirements. The requirements are ANDed.
+                              items:
+                                description: |-
+                                  A label selector requirement is a selector that contains values, a key, and an operator that
+                                  relates the key and values.
+                                properties:
+                                  key:
+                                    description: key is the label key that the selector
+                                      applies to.
+                                    type: string
+                                  operator:
+                                    description: |-
+                                      operator represents a key's relationship to a set of values.
+                                      Valid operators are In, NotIn, Exists and DoesNotExist.
+                                    type: string
+                                  values:
+                                    description: |-
+                                      values is an array of string values. If the operator is In or NotIn,
+                                      the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                                      the values array must be empty. This array is replaced during a strategic
+                                      merge patch.
+                                    items:
+                                      type: string
+                                    type: array
+                                    x-kubernetes-list-type: atomic
+                                required:
+                                - key
+                                - operator
+                                type: object
+                              type: array
+                              x-kubernetes-list-type: atomic
+                            matchLabels:
+                              additionalProperties:
+                                type: string
+                              description: |-
+                                matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                                map is equivalent to an element of matchExpressions, whose key field is "key", the
+                                operator is "In", and the values array contains only "value". The requirements are ANDed.
+                              type: object
+                          type: object
+                          x-kubernetes-map-type: atomic
                         portForwards:
                           description: PortForwards limits port forwards.
                           properties:
+                            ports:
+                              description: Ports lists the WAN ports that may be forwarded.
+                              items:
+                                description: PortRange is a port, such as "443", or
+                                  an inclusive range, such as "30000-30100".
+                                maxLength: 11
+                                pattern: ^[1-9][0-9]{0,4}(-[1-9][0-9]{0,4})?$
+                                type: string
+                                x-kubernetes-validations:
+                                - message: must be a port up to 65535 or an ascending
+                                    range
+                                  rule: self.split('-').all(p, int(p) <= 65535) &&
+                                    int(self.split('-')[0]) <= int(self.split('-')[size(self.split('-'))
+                                    - 1])
+                              maxItems: 64
+                              type: array
+                              x-kubernetes-list-type: set
+                            reservedPorts:
+                              description: |-
+                                ReservedPorts lists WAN ports that may never be forwarded, even if ports
+                                includes them. Use it for services on the gateway itself, such as a VPN server.
+                              items:
+                                description: PortRange is a port, such as "443", or
+                                  an inclusive range, such as "30000-30100".
+                                maxLength: 11
+                                pattern: ^[1-9][0-9]{0,4}(-[1-9][0-9]{0,4})?$
+                                type: string
+                                x-kubernetes-validations:
+                                - message: must be a port up to 65535 or an ascending
+                                    range
+                                  rule: self.split('-').all(p, int(p) <= 65535) &&
+                                    int(self.split('-')[0]) <= int(self.split('-')[size(self.split('-'))
+                                    - 1])
+                              maxItems: 64
+                              type: array
+                              x-kubernetes-list-type: set
                             targets:
                               description: |-
                                 Targets lists the CIDRs that forwards may point at. List only the

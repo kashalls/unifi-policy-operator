@@ -40,25 +40,21 @@ func (r *Reconciler) loadBalancerIPs(ctx context.Context) (map[netip.Addr]struct
 func staleForwards(
 	forwards []unifi.PortForward, clusterID string, targets []string, serviceIPs map[netip.Addr]struct{},
 ) ([]unifiv1alpha1.ForwardStatus, error) {
-	prefixes := make([]netip.Prefix, 0, len(targets))
-	for _, target := range targets {
-		prefix, err := netip.ParsePrefix(target)
-		if err != nil {
-			return nil, fmt.Errorf("console: allowed target: %w", err)
-		}
-		prefixes = append(prefixes, prefix.Masked())
+	prefixes, err := parsePrefixes(targets)
+	if err != nil {
+		return nil, err
 	}
 
 	var stale []unifiv1alpha1.ForwardStatus
 	for _, forward := range forwards {
-		if strings.HasPrefix(forward.Name, "k8s:"+clusterID+"/") {
+		if isOwned(forward.Name, clusterID) {
 			continue
 		}
 		ip, err := netip.ParseAddr(forward.TargetAddress)
 		if err != nil {
 			continue
 		}
-		if !slices.ContainsFunc(prefixes, func(p netip.Prefix) bool { return p.Contains(ip) }) {
+		if !prefixesContain(prefixes, ip) {
 			continue
 		}
 		if _, held := serviceIPs[ip]; held {
@@ -75,4 +71,29 @@ func staleForwards(
 	}
 	slices.SortFunc(stale, func(a, b unifiv1alpha1.ForwardStatus) int { return cmp.Compare(a.ID, b.ID) })
 	return stale, nil
+}
+
+// markerPrefix starts the names of the objects that this cluster owns.
+func markerPrefix(clusterID string) string {
+	return "k8s:" + clusterID + "/"
+}
+
+func isOwned(name, clusterID string) bool {
+	return strings.HasPrefix(name, markerPrefix(clusterID))
+}
+
+func parsePrefixes(targets []string) ([]netip.Prefix, error) {
+	prefixes := make([]netip.Prefix, 0, len(targets))
+	for _, target := range targets {
+		prefix, err := netip.ParsePrefix(target)
+		if err != nil {
+			return nil, fmt.Errorf("console: allowed target: %w", err)
+		}
+		prefixes = append(prefixes, prefix.Masked())
+	}
+	return prefixes, nil
+}
+
+func prefixesContain(prefixes []netip.Prefix, ip netip.Addr) bool {
+	return slices.ContainsFunc(prefixes, func(p netip.Prefix) bool { return p.Contains(ip) })
 }

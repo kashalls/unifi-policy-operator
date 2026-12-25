@@ -1,0 +1,214 @@
+package console
+
+import (
+	"context"
+	"fmt"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	unifiv1alpha1 "github.com/kashalls/unifi-policy-operator/api/v1alpha1"
+)
+
+// reconcileForwards plans the PortForwards of a console and reports the result.
+func (r *Reconciler) reconcileForwards(
+	ctx context.Context, console *unifiv1alpha1.Console, seen *observation, forwards []unifiv1alpha1.PortForward,
+) error {
+	requests := make([]request, 0, len(forwards))
+	for i := range forwards {
+		req, err := r.loadRequest(ctx, &forwards[i])
+		if err != nil {
+			return err
+		}
+		requests = append(requests, req)
+	}
+	sortRequests(requests)
+
+	decisions, err := plan(console, seen, requests)
+	if err != nil {
+		return err
+	}
+	for i, d := range decisions {
+		if err := r.updateForward(ctx, requests[i].forward, func(status *unifiv1alpha1.PortForwardStatus) {
+			setDecision(status, requests[i].forward.Generation, d)
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// rejectForwards reports that the console of the forwards does not exist.
+func (r *Reconciler) rejectForwards(ctx context.Context, name string, forwards []unifiv1alpha1.PortForward) error {
+	for i := range forwards {
+		if err := r.updateForward(ctx, &forwards[i], func(status *unifiv1alpha1.PortForwardStatus) {
+			setDecision(status, forwards[i].Generation, decision{
+				reason:  unifiv1alpha1.ReasonConsoleNotFound,
+				message: fmt.Sprintf("Console %q does not exist", name),
+				action:  unifiv1alpha1.ActionNone,
+			})
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// suspendForwards reports that the console could not be read. The last decision
+// and its observedGeneration stay, because nothing was decided anew.
+func (r *Reconciler) suspendForwards(
+	ctx context.Context, forwards []unifiv1alpha1.PortForward, reason string,
+) error {
+	for i := range forwards {
+		if err := r.updateForward(ctx, &forwards[i], func(status *unifiv1alpha1.PortForwardStatus) {
+			meta.SetStatusCondition(&status.Conditions, metav1.Condition{
+				Type: unifiv1alpha1.ConditionProgrammed, Status: metav1.ConditionUnknown, Reason: reason,
+				Message:            "The console could not be read, see the Console's status",
+				ObservedGeneration: forwards[i].Generation,
+			})
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func setDecision(status *unifiv1alpha1.PortForwardStatus, generation int64, d decision) {
+	status.ObservedGeneration = generation
+	status.Site = d.site
+	status.Target = d.target
+	status.PlannedAction = d.action
+
+	accepted := metav1.Condition{
+		Type: unifiv1alpha1.ConditionAccepted, Status: metav1.ConditionFalse,
+		Reason: d.reason, Message: d.message, ObservedGeneration: generation,
+	}
+	programmed := metav1.Condition{
+		Type: unifiv1alpha1.ConditionProgrammed, Status: metav1.ConditionFalse, ObservedGeneration: generation,
+	}
+	if d.reason == unifiv1alpha1.ReasonAccepted {
+		accepted.Status = metav1.ConditionTrue
+	}
+	switch {
+	case d.action != unifiv1alpha1.ActionNone:
+		programmed.Reason, programmed.Message = unifiv1alpha1.ReasonObserveOnly, d.plan
+	case accepted.Status == metav1.ConditionTrue:
+		programmed.Status = metav1.ConditionTrue
+		programmed.Reason, programmed.Message = unifiv1alpha1.ReasonInSync, "The console matches the request"
+	default:
+		programmed.Reason, programmed.Message = unifiv1alpha1.ReasonNotAccepted, "Nothing to change on the console"
+	}
+	meta.SetStatusCondition(&status.Conditions, accepted)
+	meta.SetStatusCondition(&status.Conditions, programmed)
+}
+
+func (r *Reconciler) updateForward(
+	ctx context.Context, forward *unifiv1alpha1.PortForward, change func(*unifiv1alpha1.PortForwardStatus),
+) error {
+	original := forward.DeepCopy()
+	change(&forward.Status)
+	if equality.Semantic.DeepEqual(original.Status, forward.Status) {
+		return nil
+	}
+	if err := r.Status().Patch(ctx, forward, client.MergeFrom(original)); client.IgnoreNotFound(err) != nil {
+		return fmt.Errorf("console: updating PortForward %s/%s: %w", forward.Namespace, forward.Name, err)
+	}
+	return nil
+}
+
+func (r *Reconciler) loadRequest(ctx context.Context, forward *unifiv1alpha1.PortForward) (request, error) {
+	req := request{forward: forward}
+
+	var namespace corev1.Namespace
+	if err := r.Get(ctx, types.NamespacedName{Name: forward.Namespace}, &namespace); err != nil {
+		return req, fmt.Errorf("console: reading Namespace %s: %w", forward.Namespace, err)
+	}
+	req.namespaceLabels = namespace.Labels
+
+	if ref := forward.Spec.TargetRef; ref != nil {
+		var service corev1.Service
+		err := r.Get(ctx, types.NamespacedName{Namespace: forward.Namespace, Name: ref.Name}, &service)
+		switch {
+		case err == nil && service.DeletionTimestamp.IsZero():
+			req.service = &service
+		case err != nil && !apierrors.IsNotFound(err):
+			return req, fmt.Errorf("console: reading Service %s/%s: %w", forward.Namespace, ref.Name, err)
+		}
+	}
+	return req, nil
+}
+
+// forwardsOf lists the PortForwards that match, leaving out any being deleted.
+func (r *Reconciler) forwardsOf(
+	ctx context.Context, match func(*unifiv1alpha1.PortForward) bool, opts ...client.ListOption,
+) ([]unifiv1alpha1.PortForward, error) {
+	var list unifiv1alpha1.PortForwardList
+	if err := r.List(ctx, &list, opts...); err != nil {
+		return nil, fmt.Errorf("console: listing PortForwards: %w", err)
+	}
+	var matches []unifiv1alpha1.PortForward
+	for _, forward := range list.Items {
+		if forward.DeletionTimestamp.IsZero() && match(&forward) {
+			matches = append(matches, forward)
+		}
+	}
+	return matches, nil
+}
+
+func consoleOfForward(_ context.Context, object client.Object) []reconcile.Request {
+	forward, ok := object.(*unifiv1alpha1.PortForward)
+	if !ok {
+		return nil
+	}
+	return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: forward.Spec.ConsoleRef.Name}}}
+}
+
+// consolesOfService maps a Service to the consoles of the PortForwards that target it.
+func (r *Reconciler) consolesOfService(ctx context.Context, service client.Object) []reconcile.Request {
+	return r.consolesOf(ctx, service.GetNamespace(), func(forward *unifiv1alpha1.PortForward) bool {
+		return forward.Spec.TargetRef != nil && forward.Spec.TargetRef.Name == service.GetName()
+	})
+}
+
+// consolesOfNamespace maps a Namespace to the consoles of the PortForwards in it.
+func (r *Reconciler) consolesOfNamespace(ctx context.Context, namespace client.Object) []reconcile.Request {
+	return r.consolesOf(ctx, namespace.GetName(), func(*unifiv1alpha1.PortForward) bool { return true })
+}
+
+func (r *Reconciler) consolesOf(
+	ctx context.Context, namespace string, match func(*unifiv1alpha1.PortForward) bool,
+) []reconcile.Request {
+	forwards, err := r.forwardsOf(ctx, match, client.InNamespace(namespace))
+	if err != nil {
+		log.FromContext(ctx).Error(err, "mapping an event to consoles", "namespace", namespace)
+		return nil
+	}
+	var requests []reconcile.Request
+	for i := range forwards {
+		requests = append(requests, consoleOfForward(ctx, &forwards[i])...)
+	}
+	return requests
+}
+
+// serviceTargetChanged drops Service updates that cannot affect a forward, since
+// each one that passes costs several requests to the console.
+var serviceTargetChanged = predicate.Funcs{
+	UpdateFunc: func(e event.UpdateEvent) bool {
+		before, okBefore := e.ObjectOld.(*corev1.Service)
+		after, okAfter := e.ObjectNew.(*corev1.Service)
+		return !okBefore || !okAfter ||
+			before.Spec.Type != after.Spec.Type ||
+			before.DeletionTimestamp.IsZero() != after.DeletionTimestamp.IsZero() ||
+			!equality.Semantic.DeepEqual(before.Spec.Ports, after.Spec.Ports) ||
+			!equality.Semantic.DeepEqual(before.Status.LoadBalancer, after.Status.LoadBalancer)
+	},
+}

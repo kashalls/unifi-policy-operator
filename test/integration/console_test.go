@@ -158,7 +158,7 @@ func newFakeConsole(t *testing.T) *fakeConsole {
 	forward := func(id, name, ip string) map[string]any {
 		return map[string]any{
 			"_id": id, "name": name, "enabled": true, "proto": "tcp",
-			"dst_port": "25565", "fwd": ip, "fwd_port": "25565",
+			"dst_port": "25565", "fwd": ip, "fwd_port": "25565", "pfwd_interface": "wan",
 		}
 	}
 	responses := map[string]any{
@@ -243,7 +243,7 @@ func createSecret(t *testing.T, key string) *corev1.Secret {
 	return secret
 }
 
-func createLoadBalancer(t *testing.T, name, ip string) {
+func createLoadBalancer(t *testing.T, name, ip string) *corev1.Service {
 	t.Helper()
 	service := &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
@@ -257,6 +257,7 @@ func createLoadBalancer(t *testing.T, name, ip string) {
 	if err := k8s.Status().Update(t.Context(), service); err != nil {
 		t.Fatal(err)
 	}
+	return service
 }
 
 // reconcileNow changes the spec, which triggers a pass without waiting for the interval.
@@ -380,6 +381,12 @@ func TestConsoleValidation(t *testing.T) {
 		"duplicate site": func(s *unifiv1alpha1.ConsoleSpec) { s.Sites = append(s.Sites, s.Sites[0]) },
 		"bad CIDR": func(s *unifiv1alpha1.ConsoleSpec) {
 			s.Sites[0].Allow.PortForwards.Targets = []string{"10.50.0.0"}
+		},
+		"port too high": func(s *unifiv1alpha1.ConsoleSpec) {
+			s.Sites[0].Allow.PortForwards.Ports = []unifiv1alpha1.PortRange{"70000"}
+		},
+		"descending port range": func(s *unifiv1alpha1.ConsoleSpec) {
+			s.Sites[0].Allow.PortForwards.ReservedPorts = []unifiv1alpha1.PortRange{"900-80"}
 		},
 	}
 	for name, change := range tests {
