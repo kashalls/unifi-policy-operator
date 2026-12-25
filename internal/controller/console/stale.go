@@ -35,10 +35,10 @@ func (r *Reconciler) loadBalancerIPs(ctx context.Context) (map[netip.Addr]struct
 	return ips, nil
 }
 
-// staleForwards returns the forwards that point into targets at an IP that no
-// Service holds, leaving out those that carry this cluster's ownership marker.
+// staleForwards returns the leftovers, and the forwards without this cluster's
+// marker that point into targets at an IP that no Service holds.
 func staleForwards(
-	forwards []unifi.PortForward, clusterID string, targets []string, serviceIPs map[netip.Addr]struct{},
+	forwards, leftovers []unifi.PortForward, clusterID string, targets []string, serviceIPs map[netip.Addr]struct{},
 ) ([]unifiv1alpha1.ForwardStatus, error) {
 	prefixes, err := parsePrefixes(targets)
 	if err != nil {
@@ -48,17 +48,17 @@ func staleForwards(
 	var stale []unifiv1alpha1.ForwardStatus
 	for _, forward := range forwards {
 		if isOwned(forward.Name, clusterID) {
-			continue
-		}
-		ip, err := netip.ParseAddr(forward.TargetAddress)
-		if err != nil {
-			continue
-		}
-		if !prefixesContain(prefixes, ip) {
-			continue
-		}
-		if _, held := serviceIPs[ip]; held {
-			continue
+			if !slices.Contains(leftovers, forward) {
+				continue
+			}
+		} else {
+			ip, err := netip.ParseAddr(forward.TargetAddress)
+			if err != nil || !prefixesContain(prefixes, ip) {
+				continue
+			}
+			if _, held := serviceIPs[ip]; held {
+				continue
+			}
 		}
 		stale = append(stale, unifiv1alpha1.ForwardStatus{
 			ID:       forward.ID,

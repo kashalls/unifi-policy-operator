@@ -17,7 +17,6 @@ rules:
   - unifi.ok8.sh
   resources:
   - consoles
-  - portforwards
   verbs:
   - get
   - list
@@ -31,6 +30,15 @@ rules:
   - get
   - patch
   - update
+- apiGroups:
+  - unifi.ok8.sh
+  resources:
+  - portforwards
+  verbs:
+  - get
+  - list
+  - patch
+  - watch
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role

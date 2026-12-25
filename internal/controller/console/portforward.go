@@ -3,6 +3,7 @@ package console
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -19,44 +20,69 @@ import (
 	unifiv1alpha1 "github.com/kashalls/unifi-policy-operator/api/v1alpha1"
 )
 
-// reconcileForwards plans the PortForwards of a console and reports the result.
-func (r *Reconciler) reconcileForwards(
+// forwardSet is the PortForwards that matter to one console.
+type forwardSet struct {
+	active   []unifiv1alpha1.PortForward
+	deleting []unifiv1alpha1.PortForward
+	// names holds the namespace/name of every PortForward in the cluster, apart
+	// from those in deleting. It covers other Consoles too, because two of them
+	// can point at the same UniFi console.
+	names map[string]bool
+}
+
+func (r *Reconciler) loadForwards(ctx context.Context, consoleName string) (*forwardSet, error) {
+	var list unifiv1alpha1.PortForwardList
+	if err := r.List(ctx, &list); err != nil {
+		return nil, fmt.Errorf("console: listing PortForwards: %w", err)
+	}
+	set := &forwardSet{names: map[string]bool{}}
+	for _, forward := range list.Items {
+		mine := forward.Spec.ConsoleRef.Name == consoleName
+		if mine && !forward.DeletionTimestamp.IsZero() {
+			set.deleting = append(set.deleting, forward)
+			continue
+		}
+		set.names[forward.Namespace+"/"+forward.Name] = true
+		if mine {
+			set.active = append(set.active, forward)
+		}
+	}
+	return set, nil
+}
+
+// planForwards decides what each PortForward needs. The results are in the same order.
+func (r *Reconciler) planForwards(
 	ctx context.Context, console *unifiv1alpha1.Console, seen *observation, forwards []unifiv1alpha1.PortForward,
-) error {
+) ([]request, []decision, error) {
 	requests := make([]request, 0, len(forwards))
 	for i := range forwards {
 		req, err := r.loadRequest(ctx, &forwards[i])
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		requests = append(requests, req)
 	}
 	sortRequests(requests)
-
 	decisions, err := plan(console, seen, requests)
-	if err != nil {
-		return err
-	}
-	for i, d := range decisions {
-		if err := r.updateForward(ctx, requests[i].forward, func(status *unifiv1alpha1.PortForwardStatus) {
-			setDecision(status, requests[i].forward.Generation, d)
+	return requests, decisions, err
+}
+
+// rejectForwards reports that the console of the forwards does not exist.
+func (r *Reconciler) rejectForwards(ctx context.Context, name string, forwards *forwardSet) error {
+	message := fmt.Sprintf("Console %q does not exist", name)
+	for i := range forwards.active {
+		if err := r.updateForward(ctx, &forwards.active[i], func(status *unifiv1alpha1.PortForwardStatus) {
+			setDecision(status, forwards.active[i].Generation, decision{
+				reason:  unifiv1alpha1.ReasonConsoleNotFound,
+				message: message,
+				action:  unifiv1alpha1.ActionNone,
+			})
 		}); err != nil {
 			return err
 		}
 	}
-	return nil
-}
-
-// rejectForwards reports that the console of the forwards does not exist.
-func (r *Reconciler) rejectForwards(ctx context.Context, name string, forwards []unifiv1alpha1.PortForward) error {
-	for i := range forwards {
-		if err := r.updateForward(ctx, &forwards[i], func(status *unifiv1alpha1.PortForwardStatus) {
-			setDecision(status, forwards[i].Generation, decision{
-				reason:  unifiv1alpha1.ReasonConsoleNotFound,
-				message: fmt.Sprintf("Console %q does not exist", name),
-				action:  unifiv1alpha1.ActionNone,
-			})
-		}); err != nil {
+	for i := range forwards.deleting {
+		if err := r.blockDeletion(ctx, &forwards.deleting[i], message); err != nil {
 			return err
 		}
 	}
@@ -66,8 +92,9 @@ func (r *Reconciler) rejectForwards(ctx context.Context, name string, forwards [
 // suspendForwards reports that the console could not be read. The last decision
 // and its observedGeneration stay, because nothing was decided anew.
 func (r *Reconciler) suspendForwards(
-	ctx context.Context, forwards []unifiv1alpha1.PortForward, reason string,
+	ctx context.Context, set *forwardSet, reason string,
 ) error {
+	forwards := slices.Concat(set.active, set.deleting)
 	for i := range forwards {
 		if err := r.updateForward(ctx, &forwards[i], func(status *unifiv1alpha1.PortForwardStatus) {
 			meta.SetStatusCondition(&status.Conditions, metav1.Condition{
@@ -99,6 +126,8 @@ func setDecision(status *unifiv1alpha1.PortForwardStatus, generation int64, d de
 		accepted.Status = metav1.ConditionTrue
 	}
 	switch {
+	case d.err != nil:
+		programmed.Reason, programmed.Message = unifiv1alpha1.ReasonProgrammingFailed, d.err.Error()
 	case d.action != unifiv1alpha1.ActionNone:
 		programmed.Reason, programmed.Message = unifiv1alpha1.ReasonObserveOnly, d.plan
 	case accepted.Status == metav1.ConditionTrue:

@@ -26,10 +26,12 @@ const (
 	// ReasonConflict means something else holds the WAN port.
 	ReasonConflict = "Conflict"
 
-	// ReasonObserveOnly means a change is planned but the operator does not make changes.
+	// ReasonObserveOnly means a change is planned but the Console is in Observe mode.
 	ReasonObserveOnly = "ObserveOnly"
 	// ReasonInSync means the console already matches the request.
 	ReasonInSync = "InSync"
+	// ReasonProgrammingFailed means the console refused a change, or it could not be made.
+	ReasonProgrammingFailed = "ProgrammingFailed"
 	// ReasonNotAccepted means nothing is planned because the request was not accepted.
 	ReasonNotAccepted = "NotAccepted"
 )
@@ -146,7 +148,7 @@ type PortForwardStatus struct {
 	// +optional
 	Target string `json:"target,omitempty"`
 
-	// PlannedAction is the change that the operator would make on the console.
+	// PlannedAction is the change that is still to be made on the console.
 	// +optional
 	PlannedAction PlannedAction `json:"plannedAction,omitempty"`
 

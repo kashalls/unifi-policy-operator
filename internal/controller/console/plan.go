@@ -34,6 +34,14 @@ type decision struct {
 	action  unifiv1alpha1.PlannedAction
 	// plan describes the action.
 	plan string
+	// name is the marked name of the forward on the console.
+	name string
+	// have is the forward on the console, or nil if there is none.
+	have *unifi.PortForward
+	// want is the forward to create, or the one to change have into.
+	want unifi.PortForward
+	// err is why the action could not be carried out.
+	err error
 }
 
 // claim is a WAN port that a request in this cluster holds.
@@ -157,9 +165,13 @@ func planAction(d *decision, forward *unifiv1alpha1.PortForward, clusterID strin
 	name := markerPrefix(clusterID) + forward.Namespace + "/" + forward.Name
 	owned := slices.IndexFunc(existing, func(f unifi.PortForward) bool { return f.Name == name })
 
-	d.action = unifiv1alpha1.ActionNone
+	d.action, d.name = unifiv1alpha1.ActionNone, name
+	if owned >= 0 {
+		have := existing[owned]
+		d.have = &have
+	}
 	if d.reason != unifiv1alpha1.ReasonAccepted {
-		if owned >= 0 {
+		if d.have != nil {
 			d.action = unifiv1alpha1.ActionDelete
 			d.plan = fmt.Sprintf("Would delete %q", name)
 		}
@@ -167,21 +179,20 @@ func planAction(d *decision, forward *unifiv1alpha1.PortForward, clusterID strin
 	}
 
 	host, port, _ := net.SplitHostPort(d.target) //nolint:errcheck // formatted by netip.AddrPort
-	want := unifi.PortForward{
+	d.want = unifi.PortForward{
 		Name: name, Enabled: true, Protocol: apiProtocol(forward.Spec.Protocol),
 		Port: strconv.Itoa(int(forward.Spec.Port)), TargetAddress: host, TargetPort: port,
 		Interface: primaryWAN,
 	}
-	if owned < 0 {
+	if d.have == nil {
 		d.action = unifiv1alpha1.ActionCreate
-		d.plan = fmt.Sprintf("Would create %q: %s", name, describe(want))
+		d.plan = fmt.Sprintf("Would create %q: %s", name, describe(d.want))
 		return
 	}
-	have := existing[owned]
-	want.ID = have.ID
-	if have != want {
+	d.want.ID = d.have.ID
+	if *d.have != d.want {
 		d.action = unifiv1alpha1.ActionUpdate
-		d.plan = fmt.Sprintf("Would update %q from %s to %s", name, describe(have), describe(want))
+		d.plan = fmt.Sprintf("Would update %q from %s to %s", name, describe(*d.have), describe(d.want))
 	}
 }
 

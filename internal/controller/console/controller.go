@@ -1,5 +1,4 @@
-// Package console reconciles Consoles and the PortForwards that use them. It
-// only reads from the console.
+// Package console reconciles Consoles and the PortForwards that use them.
 package console
 
 import (
@@ -34,8 +33,8 @@ const (
 
 var errCredentials = errors.New("credentials unavailable")
 
-// Reconciler reports the state of a console, and what each PortForward on it
-// would change. One pass covers the whole console, so that competing requests
+// Reconciler brings a console in line with its PortForwards, or reports what that
+// would change, depending on the mode. One pass covers the whole console, so that competing requests
 // are decided together.
 type Reconciler struct {
 	client.Client
@@ -48,16 +47,14 @@ type Reconciler struct {
 
 // +kubebuilder:rbac:groups=unifi.ok8.sh,resources=consoles,verbs=get;list;watch
 // +kubebuilder:rbac:groups=unifi.ok8.sh,resources=consoles/status,verbs=get;patch;update
-// +kubebuilder:rbac:groups=unifi.ok8.sh,resources=portforwards,verbs=get;list;watch
+// +kubebuilder:rbac:groups=unifi.ok8.sh,resources=portforwards,verbs=get;list;patch;watch
 // +kubebuilder:rbac:groups=unifi.ok8.sh,resources=portforwards/status,verbs=get;patch;update
 // +kubebuilder:rbac:groups="",resources=namespaces;services,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",namespace=unifi-policy-operator,resources=secrets,verbs=get
 
-// Reconcile reads the console and updates the status.
+// Reconcile reads the console, makes any changes, and updates the status.
 func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	forwards, err := r.forwardsOf(ctx, func(forward *unifiv1alpha1.PortForward) bool {
-		return forward.Spec.ConsoleRef.Name == req.Name
-	})
+	forwards, err := r.loadForwards(ctx, req.Name)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -69,11 +66,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 	original := console.DeepCopy()
 
-	seen, err := r.observe(ctx, &console, len(forwards) > 0)
+	done, err := r.sync(ctx, &console, forwards)
 	reason := failureReason(err)
 	switch {
 	case err == nil:
-		setObserved(&console, seen)
 	case reason != "":
 		log.FromContext(ctx).Error(err, "reading console", "reason", reason)
 		setFailed(&console, reason, err)
@@ -91,7 +87,69 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if reason != "" {
 		return ctrl.Result{RequeueAfter: retryInterval}, r.suspendForwards(ctx, forwards, reason)
 	}
-	return ctrl.Result{RequeueAfter: resyncInterval}, r.reconcileForwards(ctx, &console, seen, forwards)
+	if !done {
+		return ctrl.Result{RequeueAfter: retryInterval}, nil
+	}
+	return ctrl.Result{RequeueAfter: resyncInterval}, nil
+}
+
+// sync makes one pass over the console and its PortForwards. It sets the status
+// of the console, but leaves saving it to the caller. The result is false if a
+// change has to be tried again.
+func (r *Reconciler) sync(
+	ctx context.Context, console *unifiv1alpha1.Console, forwards *forwardSet,
+) (bool, error) {
+	apiKey, err := r.apiKey(ctx, console.Spec.CredentialsSecretRef)
+	if err != nil {
+		return false, err
+	}
+	serviceIPs, err := r.loadBalancerIPs(ctx)
+	if err != nil {
+		return false, err
+	}
+	api := unifi.New(console.Spec.URL, apiKey, console.Spec.InsecureSkipTLSVerify)
+	defer api.Close()
+
+	seen, err := observe(ctx, api, console, len(forwards.active)+len(forwards.deleting) > 0)
+	if err != nil {
+		return false, err
+	}
+	requests, decisions, err := r.planForwards(ctx, console, seen, forwards.active)
+	if err != nil {
+		return false, err
+	}
+
+	done := true
+	if console.Spec.Mode == unifiv1alpha1.ModeEnforce {
+		leftovers := findLeftovers(console.Spec.ClusterID, seen, forwards, decisions)
+		if done, err = r.enforce(ctx, api, seen, leftovers, requests, decisions); err != nil {
+			return false, err
+		}
+	}
+	for i, d := range decisions {
+		forward := requests[i].forward
+		if err := r.updateForward(ctx, forward, func(status *unifiv1alpha1.PortForwardStatus) {
+			setDecision(status, forward.Generation, d)
+		}); err != nil {
+			return false, err
+		}
+	}
+	released, err := r.release(ctx, console, seen, forwards.deleting)
+	if err != nil {
+		return false, err
+	}
+
+	leftovers := findLeftovers(console.Spec.ClusterID, seen, forwards, decisions)
+	for i := range seen.sites {
+		site := &seen.sites[i]
+		site.StaleForwards, err = staleForwards(seen.forwards[site.Name], leftovers[site.Name],
+			console.Spec.ClusterID, seen.targets[site.Name], serviceIPs)
+		if err != nil {
+			return false, err
+		}
+	}
+	setObserved(console, seen)
+	return done && released, nil
 }
 
 // observation is what one pass over the console found.
@@ -101,26 +159,23 @@ type observation struct {
 	unresolved []string
 	// forwards holds every port forward on each site, by site name.
 	forwards map[string][]unifi.PortForward
+	// targets holds the allowed targets of each site, by site name.
+	targets map[string][]string
+	// unifiSites holds the sites as the API returned them, by name.
+	unifiSites map[string]unifi.Site
+}
+
+// remove forgets a forward that was removed from the console.
+func (o *observation) remove(site, id string) {
+	o.forwards[site] = slices.DeleteFunc(o.forwards[site], func(f unifi.PortForward) bool { return f.ID == id })
 }
 
 // observe reads the console. It reads port forwards only if something needs them,
 // because they come from an undocumented API. Requests need them even without
 // allowed targets, so that a forward which is no longer allowed is noticed.
-func (r *Reconciler) observe(
-	ctx context.Context, console *unifiv1alpha1.Console, hasRequests bool,
+func observe(
+	ctx context.Context, api *unifi.Client, console *unifiv1alpha1.Console, hasRequests bool,
 ) (*observation, error) {
-	apiKey, err := r.apiKey(ctx, console.Spec.CredentialsSecretRef)
-	if err != nil {
-		return nil, err
-	}
-	serviceIPs, err := r.loadBalancerIPs(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	api := unifi.New(console.Spec.URL, apiKey, console.Spec.InsecureSkipTLSVerify)
-	defer api.Close()
-
 	version, err := api.Version(ctx)
 	if err != nil {
 		return nil, &consoleError{err}
@@ -130,7 +185,12 @@ func (r *Reconciler) observe(
 		return nil, &consoleError{err}
 	}
 
-	seen := &observation{version: version, forwards: map[string][]unifi.PortForward{}}
+	seen := &observation{
+		version:    version,
+		forwards:   map[string][]unifi.PortForward{},
+		targets:    map[string][]string{},
+		unifiSites: map[string]unifi.Site{},
+	}
 	for _, spec := range console.Spec.Sites {
 		site, err := byName(sites, spec.Name, func(s unifi.Site) string { return s.Name })
 		if err != nil {
@@ -138,6 +198,8 @@ func (r *Reconciler) observe(
 			continue
 		}
 		status := unifiv1alpha1.SiteStatus{Name: site.Name, ID: site.ID}
+		seen.unifiSites[site.Name] = site
+		seen.targets[site.Name] = spec.Allow.PortForwards.Targets
 
 		if names := zoneNames(spec.Allow.ZonePairs); len(names) > 0 {
 			zones, err := api.Zones(ctx, site)
@@ -154,16 +216,12 @@ func (r *Reconciler) observe(
 			}
 		}
 
-		if hasRequests || len(spec.Allow.PortForwards.Targets) > 0 {
+		if hasRequests || console.Spec.Mode == unifiv1alpha1.ModeEnforce || len(spec.Allow.PortForwards.Targets) > 0 {
 			forwards, err := api.PortForwards(ctx, site)
 			if err != nil {
 				return nil, &consoleError{err}
 			}
 			seen.forwards[site.Name] = forwards
-			status.StaleForwards, err = staleForwards(forwards, console.Spec.ClusterID, spec.Allow.PortForwards.Targets, serviceIPs)
-			if err != nil {
-				return nil, err
-			}
 		}
 		seen.sites = append(seen.sites, status)
 	}
@@ -233,7 +291,7 @@ func setObserved(console *unifiv1alpha1.Console, seen *observation) {
 	}
 	if len(stale) > 0 {
 		setCondition(console, unifiv1alpha1.ConditionStaleForwards, metav1.ConditionTrue,
-			unifiv1alpha1.ReasonStaleForwardsFound, "No Service holds the target of: "+strings.Join(stale, ", "))
+			unifiv1alpha1.ReasonStaleForwardsFound, "Nothing in the cluster uses: "+strings.Join(stale, ", "))
 	} else {
 		setCondition(console, unifiv1alpha1.ConditionStaleForwards, metav1.ConditionFalse,
 			unifiv1alpha1.ReasonNoStaleForwards, "No stale port forwards were found")
