@@ -71,10 +71,12 @@ rules:
   - ""
   resources:
   - secrets
+  {{- with .Values.rbac.secretNames }}
+  resourceNames:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
   verbs:
   - get
-  - list
-  - watch
 {{- if .Values.controller.leaderElection.enabled }}
 - apiGroups:
   - coordination.k8s.io

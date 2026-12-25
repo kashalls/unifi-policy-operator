@@ -4,6 +4,8 @@ package integration
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,11 +16,16 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/yaml"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
@@ -30,7 +37,8 @@ import (
 )
 
 const (
-	operatorNamespace = "default"
+	operatorNamespace = "unifi-policy-operator"
+	operatorUser      = "operator"
 	secretName        = "unifi"
 	goodKey           = "good-key"
 )
@@ -70,11 +78,23 @@ func run(m *testing.M) int {
 	if k8s, err = client.New(cfg, client.Options{Scheme: scheme}); err != nil {
 		panic(err)
 	}
-	mgr, err := ctrl.NewManager(cfg, ctrl.Options{Scheme: scheme, Metrics: metricsserver.Options{BindAddress: "0"}})
+	if err := grantOperatorRole(ctx); err != nil {
+		panic(err)
+	}
+	operatorConfig := rest.CopyConfig(cfg)
+	operatorConfig.Impersonate.UserName = operatorUser
+	mgr, err := ctrl.NewManager(operatorConfig, ctrl.Options{
+		Scheme:  scheme,
+		Metrics: metricsserver.Options{BindAddress: "0"},
+	})
 	if err != nil {
 		panic(err)
 	}
-	reconciler := &console.Reconciler{Client: mgr.GetClient(), Namespace: operatorNamespace}
+	reconciler := &console.Reconciler{
+		Client:       mgr.GetClient(),
+		SecretReader: mgr.GetAPIReader(),
+		Namespace:    operatorNamespace,
+	}
 	if err := reconciler.SetupWithManager(mgr); err != nil {
 		panic(err)
 	}
@@ -84,6 +104,43 @@ func run(m *testing.M) int {
 		}
 	}()
 	return m.Run()
+}
+
+// grantOperatorRole applies the generated RBAC, so that the tests fail if the
+// controller needs a permission it does not declare.
+func grantOperatorRole(ctx context.Context) error {
+	namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: operatorNamespace}}
+	if err := k8s.Create(ctx, namespace); err != nil {
+		return err
+	}
+	file, err := os.Open(filepath.Join("..", "..", "config", "rbac", "role.yaml"))
+	if err != nil {
+		return err
+	}
+	defer file.Close() //nolint:errcheck // only read from
+
+	subjects := []rbacv1.Subject{{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: operatorUser}}
+	decoder := yaml.NewYAMLOrJSONDecoder(file, 4096)
+	for {
+		role := &unstructured.Unstructured{}
+		if err := decoder.Decode(role); errors.Is(err, io.EOF) {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		if err := k8s.Create(ctx, role); err != nil {
+			return err
+		}
+		objectMeta := metav1.ObjectMeta{Name: role.GetName(), Namespace: role.GetNamespace()}
+		ref := rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: role.GetKind(), Name: role.GetName()}
+		var binding client.Object = &rbacv1.ClusterRoleBinding{ObjectMeta: objectMeta, Subjects: subjects, RoleRef: ref}
+		if role.GetKind() == "Role" {
+			binding = &rbacv1.RoleBinding{ObjectMeta: objectMeta, Subjects: subjects, RoleRef: ref}
+		}
+		if err := k8s.Create(ctx, binding); err != nil {
+			return err
+		}
+	}
 }
 
 // fakeConsole serves one site with two zones and three forwards, and fails the
@@ -202,6 +259,16 @@ func createLoadBalancer(t *testing.T, name, ip string) {
 	}
 }
 
+// reconcileNow changes the spec, which triggers a pass without waiting for the interval.
+func reconcileNow(t *testing.T, name, clusterID string) {
+	t.Helper()
+	patch := client.RawPatch(types.MergePatchType, []byte(`{"spec":{"clusterID":"`+clusterID+`"}}`))
+	object := &unifiv1alpha1.Console{ObjectMeta: metav1.ObjectMeta{Name: name}}
+	if err := k8s.Patch(t.Context(), object, patch); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // waitForReady waits until the Ready condition has the reason.
 func waitForReady(t *testing.T, name, reason string) *unifiv1alpha1.Console {
 	t.Helper()
@@ -266,18 +333,20 @@ func TestConsoleReportsMissingReferences(t *testing.T) {
 	}
 }
 
-func TestConsoleRecoversWhenTheSecretChanges(t *testing.T) {
+func TestConsoleReadsTheCurrentSecret(t *testing.T) {
 	fake := newFakeConsole(t)
 	create(t, newConsole("credentials", fake.URL))
 	waitForReady(t, "credentials", unifiv1alpha1.ReasonCredentialsUnavailable)
 
 	secret := createSecret(t, "bad-key")
+	reconcileNow(t, "credentials", "lab2")
 	waitForReady(t, "credentials", unifiv1alpha1.ReasonUnauthorized)
 
 	secret.StringData = map[string]string{"apiKey": goodKey + "\n"}
 	if err := k8s.Update(t.Context(), secret); err != nil {
 		t.Fatal(err)
 	}
+	reconcileNow(t, "credentials", "lab3")
 	waitForReady(t, "credentials", unifiv1alpha1.ReasonResolved)
 }
 

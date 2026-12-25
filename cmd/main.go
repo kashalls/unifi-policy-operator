@@ -13,13 +13,10 @@ import (
 
 	uberzap "go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
-	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/cache"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
@@ -95,13 +92,6 @@ func main() {
 		LeaderElection:          enableLeaderElection,
 		LeaderElectionID:        "unifi-policy-operator.unifi.ok8.sh",
 		LeaderElectionNamespace: controllerNamespace,
-		// Credentials only ever live in the controller namespace, so the Secret
-		// informer needs only a namespaced Role, not cluster-wide Secret access.
-		Cache: cache.Options{
-			ByObject: map[client.Object]cache.ByObject{
-				&corev1.Secret{}: {Namespaces: map[string]cache.Config{controllerNamespace: {}}},
-			},
-		},
 	})
 	if err != nil {
 		setupLog.Error(err, "unable to create manager")
@@ -109,8 +99,9 @@ func main() {
 	}
 
 	if err := (&console.Reconciler{
-		Client:    mgr.GetClient(),
-		Namespace: controllerNamespace,
+		Client:       mgr.GetClient(),
+		SecretReader: mgr.GetAPIReader(),
+		Namespace:    controllerNamespace,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "Console")
 		os.Exit(1)

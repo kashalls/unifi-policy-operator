@@ -23,8 +23,8 @@ helm install unifi-policy-operator oci://ghcr.io/kashalls/charts/unifi-policy-op
   --namespace unifi-policy-operator --create-namespace
 ```
 
-Then create a `Console`. Its credentials Secret must be in the release namespace, which is the only
-place the operator can read Secrets.
+Then create a `Console`. Its credentials Secret must be in the release namespace. If that
+namespace holds other Secrets, list the credentials Secret in `rbac.secretNames`.
 
 {{ template "chart.maintainersSection" . }}
 

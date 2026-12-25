@@ -23,7 +23,22 @@ tests:
           content:
             apiGroups: [""]
             resources: [secrets]
-            verbs: [get, list, watch]
+            verbs: [get]
+
+  - it: should limit Secrets to the names given
+    set:
+      rbac.secretNames: [unifi]
+    documentSelector:
+      path: kind
+      value: Role
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: [secrets]
+            resourceNames: [unifi]
+            verbs: [get]
 
   - it: should render nothing when disabled
     set:

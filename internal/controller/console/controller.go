@@ -18,10 +18,8 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
-	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	unifiv1alpha1 "github.com/kashalls/unifi-policy-operator/api/v1alpha1"
 	"github.com/kashalls/unifi-policy-operator/internal/unifi"
@@ -37,6 +35,9 @@ var errCredentials = errors.New("credentials unavailable")
 // Reconciler reports the state of a console in the status of its Console.
 type Reconciler struct {
 	client.Client
+	// SecretReader reads credentials without a cache. A cached client would list
+	// and watch every Secret in the namespace instead of getting the one named.
+	SecretReader client.Reader
 	// Namespace is where credentials Secrets are read from.
 	Namespace string
 }
@@ -44,7 +45,7 @@ type Reconciler struct {
 // +kubebuilder:rbac:groups=unifi.ok8.sh,resources=consoles,verbs=get;list;watch
 // +kubebuilder:rbac:groups=unifi.ok8.sh,resources=consoles/status,verbs=get;patch;update
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch
-// +kubebuilder:rbac:groups="",namespace=unifi-policy-operator,resources=secrets,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",namespace=unifi-policy-operator,resources=secrets,verbs=get
 
 // Reconcile reads the console and updates the status.
 func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -148,7 +149,7 @@ func (r *Reconciler) observe(ctx context.Context, console *unifiv1alpha1.Console
 func (r *Reconciler) apiKey(ctx context.Context, ref unifiv1alpha1.SecretKeyReference) (string, error) {
 	var secret corev1.Secret
 	name := types.NamespacedName{Namespace: r.Namespace, Name: ref.Name}
-	if err := r.Get(ctx, name, &secret); err != nil {
+	if err := r.SecretReader.Get(ctx, name, &secret); err != nil {
 		if apierrors.IsNotFound(err) {
 			return "", fmt.Errorf("%w: Secret %s not found", errCredentials, name)
 		}
@@ -259,24 +260,5 @@ func zoneNames(pairs []unifiv1alpha1.ZonePair) []string {
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&unifiv1alpha1.Console{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
-		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.consolesUsingSecret)).
 		Complete(r)
-}
-
-func (r *Reconciler) consolesUsingSecret(ctx context.Context, secret client.Object) []reconcile.Request {
-	if secret.GetNamespace() != r.Namespace {
-		return nil
-	}
-	var consoles unifiv1alpha1.ConsoleList
-	if err := r.List(ctx, &consoles); err != nil {
-		log.FromContext(ctx).Error(err, "listing consoles for a changed Secret")
-		return nil
-	}
-	var requests []reconcile.Request
-	for _, console := range consoles.Items {
-		if console.Spec.CredentialsSecretRef.Name == secret.GetName() {
-			requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&console)})
-		}
-	}
-	return requests
 }

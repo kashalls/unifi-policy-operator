@@ -151,6 +151,8 @@ controller:
 rbac:
   # -- Create the RBAC resources that the controller needs.
   create: true
+  # -- Names of the credentials Secrets that Consoles refer to. The controller only gets the Secret that a Console names; listing them here makes Kubernetes refuse any other. Empty allows any name in the release namespace.
+  secretNames: []
   # -- Annotations for the RBAC resources.
   annotations: {}
 

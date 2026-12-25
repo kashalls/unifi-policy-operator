@@ -335,6 +335,14 @@
           "description": "Create the RBAC resources that the controller needs.",
           "title": "create",
           "type": "boolean"
+        },
+        "secretNames": {
+          "description": "Names of the credentials Secrets that Consoles refer to. The controller only gets the Secret that a Console names; listing them here makes Kubernetes refuse any other. Empty allows any name in the release namespace.",
+          "items": {
+            "required": []
+          },
+          "title": "secretNames",
+          "type": "array"
         }
       },
       "required": [],

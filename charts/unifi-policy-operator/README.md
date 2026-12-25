@@ -17,8 +17,8 @@ helm install unifi-policy-operator oci://ghcr.io/kashalls/charts/unifi-policy-op
   --namespace unifi-policy-operator --create-namespace
 ```
 
-Then create a `Console`. Its credentials Secret must be in the release namespace, which is the only
-place the operator can read Secrets.
+Then create a `Console`. Its credentials Secret must be in the release namespace. If that
+namespace holds other Secrets, list the credentials Secret in `rbac.secretNames`.
 
 ## Maintainers
 
@@ -71,6 +71,7 @@ Kubernetes: `>=1.25.0-0`
 | priorityClassName | string | `""` | Priority class name for pod scheduling. |
 | rbac.annotations | object | `{}` | Annotations for the RBAC resources. |
 | rbac.create | bool | `true` | Create the RBAC resources that the controller needs. |
+| rbac.secretNames | list | `[]` | Names of the credentials Secrets that Consoles refer to. The controller only gets the Secret that a Console names; listing them here makes Kubernetes refuse any other. Empty allows any name in the release namespace. |
 | readinessProbe | object | `{"httpGet":{"path":"/readyz","port":"metrics"},"initialDelaySeconds":5,"periodSeconds":10}` | Readiness probe. |
 | replicaCount | int | `1` | Number of controller replicas (only one is active at a time via leader election). |
 | resources | object | `{}` | Pod resource requests/limits. |

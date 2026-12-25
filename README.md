@@ -64,7 +64,7 @@ spec:
 
 - `insecureSkipTLSVerify`: consoles ship with a self-signed certificate, so most need this. Anyone who can intercept the connection can then read the API key. Leave it out if your console has a trusted certificate.
 - `clusterID`: must be unique among clusters sharing a console, because it is part of the ownership marker.
-- `credentialsSecretRef`: a Secret in the operator's namespace holding a local UniFi API key, under `apiKey` unless `key` says otherwise. The operator cannot read Secrets anywhere else, so a `Console` cannot be used to send another namespace's Secret to a URL of its choosing. Username and password login is not supported.
+- `credentialsSecretRef`: a Secret in the operator's namespace holding a local UniFi API key, under `apiKey` unless `key` says otherwise. The operator gets only the Secret named here and never lists or watches others. It cannot read Secrets in other namespaces, so a `Console` cannot be used to send one to a URL of its choosing. A changed key is picked up within five minutes. Username and password login is not supported.
 - `sites`: a console can have several. Sites that are not listed are off limits. Names must match UniFi exactly, and a name used twice is an error.
 - `portForwards.targets`: list only the LoadBalancer pool. A whole VLAN would let a forward expose a node's SSH or the Kubernetes API.
 - `zonePairs`: each direction is a separate opt-in. Avoid allowing the `Gateway` zone as a destination, since that can expose the console.
@@ -184,6 +184,7 @@ It compares IPs only, not ports. If another Service has already taken over the I
 ## Security
 
 - UniFi credentials may allow far more than the `Console` allowlist does. Treat the operator as the security boundary, and restrict access to its namespace and Secret.
+- If the operator shares its namespace with other Secrets, set `rbac.secretNames` in the chart. Without it, anyone who can edit a `Console` can point it at any Secret in that namespace.
 - Only network admins should be able to edit `Console` or label namespaces.
 - Give app teams RBAC for `PortForward` and `FirewallPolicy` separately. Permission to open a WAN port is worth granting on its own.
 
