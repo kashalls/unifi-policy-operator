@@ -2,9 +2,9 @@
 
 Manage UniFi port forwards and firewall policies from Kubernetes.
 
-> **Status: early development.** Only the read-only `Console` works today. It connects, resolves
-> sites and zones, and reports stale port forwards. It never writes to UniFi. Parts of this document
-> marked _planned_ describe the design, not the code.
+> **Status: early development.** The operator only observes today: it never writes to UniFi. `Console`
+> connects and reports stale port forwards, and `PortForward` reports what it would change. Parts of
+> this document marked _planned_ describe the design, not the code.
 
 The network stays yours, and the cluster gets control of a slice you define.
 
@@ -14,7 +14,7 @@ A UniFi console often does two jobs: it runs the home internet, and it serves a 
 
 Managed by hand, those settings outlive the services they were made for. A forward to a deleted Service stays enabled, and whichever Service gets that IP next is exposed to the internet.
 
-The operator ties each port forward to its Service. When the Service goes away, so does the forward.
+The operator is designed to tie each port forward to its Service. When the Service goes away, so does the forward.
 
 ## Principles
 
@@ -30,7 +30,7 @@ All kinds are in the `unifi.ok8.sh` API group.
 | Kind             | Scope      | UniFi API           | Status    |
 | ---------------- | ---------- | ------------------- | --------- |
 | `Console`        | Cluster    | Both                | Read-only |
-| `PortForward`    | Namespaced | Older, undocumented | Planned   |
+| `PortForward`    | Namespaced | Older, undocumented | Observes  |
 | `FirewallPolicy` | Namespaced | Official            | Planned   |
 
 Not in scope: networks, Wi-Fi, devices, DNS (use ExternalDNS), the legacy non-zone firewall, and the UniFi cloud connector.
@@ -55,8 +55,13 @@ spec:
   sites:
     - name: Default
       allow:
+        namespaces:
+          matchLabels:
+            unifi.ok8.sh/port-forwards: "true"
         portForwards:
           targets: [10.50.0.0/24]
+          ports: ["25565", "30000-30100"]
+          reservedPorts: ["51820"]
         zonePairs:
           - from: Dmz
             to: IoT
@@ -66,14 +71,15 @@ spec:
 - `clusterID`: must be unique among clusters sharing a console, because it is part of the ownership marker.
 - `credentialsSecretRef`: a Secret in the operator's namespace holding a local UniFi API key, under `apiKey` unless `key` says otherwise. The operator gets only the Secret named here and never lists or watches others. It cannot read Secrets in other namespaces, so a `Console` cannot be used to send one to a URL of its choosing. A changed key is picked up within five minutes. Username and password login is not supported.
 - `sites`: a console can have several. Sites that are not listed are off limits. Names must match UniFi exactly, and a name used twice is an error.
+- `namespaces`: a label selector for the namespaces that may use the site. None may if it is left out, and `{}` allows all of them.
 - `portForwards.targets`: list only the LoadBalancer pool. A whole VLAN would let a forward expose a node's SSH or the Kubernetes API.
+- `portForwards.ports`: the WAN ports that may be forwarded. None may if it is left out.
+- `portForwards.reservedPorts`: WAN ports that may never be forwarded, even if `ports` includes them, such as a VPN server on the gateway.
 - `zonePairs`: each direction is a separate opt-in. Avoid allowing the `Gateway` zone as a destination, since that can expose the console.
 
 These fields are planned, and will arrive with the kinds that use them:
 
 - `mode`: `Observe` (default) will report planned changes in status without making them, and `Enforce` will apply them.
-- `allow.namespaces`: a label selector for the namespaces that may use the site.
-- `portForwards.ports` and `reservedPorts`: WAN ports that may be used, and ports that never may, such as a VPN server on the gateway.
 - `destinations` and `ports` on a zone pair.
 
 The status reports what was found:
@@ -83,7 +89,9 @@ The status reports what was found:
 | `Ready`         | Every site and zone was found | See the reason: `ReferenceNotFound`, `CredentialsUnavailable`, `Unauthorized` or `ConsoleUnreachable` |                               |
 | `StaleForwards` | At least one was found        | None were found                                                                                       | The console could not be read |
 
-### PortForward (planned)
+### PortForward
+
+This only observes for now: it checks the request and reports the planned change in status.
 
 ```yaml
 apiVersion: unifi.ok8.sh/v1alpha1
@@ -106,6 +114,19 @@ spec:
 `targetRef` must name a `LoadBalancer` Service in the same namespace. The IP comes from `status.loadBalancer.ingress`, so the manifest is the same whether the address is announced over BGP or L2.
 
 `target.address` can replace `targetRef` for hosts outside Kubernetes. The operator cannot tell when such a host is gone, so these forwards can go stale.
+
+The forward is always on the primary WAN. `protocol` is `TCP`, `UDP` or `TCP_UDP`, and `targetRef.port` must serve all of it.
+
+```console
+$ kubectl get portforward -A
+NAMESPACE   NAME        PROTOCOL   PORT    TARGET             ACCEPTED   PLAN     AGE
+games       minecraft   TCP        25565   10.50.0.10:25565   Accepted   Create   5s
+```
+
+| Condition    | True                                                                | False                                                                                                | Unknown                       |
+| ------------ | ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- | ----------------------------- |
+| `Accepted`   | The request is allowed, its target exists, and the WAN port is free | See the reason: `ConsoleNotFound`, `SiteNotFound`, `NotAllowed`, `TargetNotFound` or `Conflict`      |                               |
+| `Programmed` | The console matches the request                                     | `ObserveOnly` with the planned change in the message, or `NotAccepted` if there is nothing to change | The console could not be read |
 
 ### FirewallPolicy (planned)
 
@@ -135,7 +156,9 @@ For both kinds, `site` is optional when the console lists only one, and `console
 
 ## Behavior
 
-### PortForward lifecycle (planned)
+### PortForward lifecycle
+
+Today these actions are only reported, as `status.plannedAction`. Finalizers are planned.
 
 | Event                              | Action                                          |
 | ---------------------------------- | ----------------------------------------------- |
@@ -149,7 +172,7 @@ For both kinds, `site` is optional when the console lists only one, and `console
 
 While the console is unreachable, existing forwards stay active and deletions wait on the finalizer.
 
-### Ownership (planned)
+### Ownership
 
 Objects are marked by name, because the official firewall API has no labels and cannot filter on description:
 
@@ -157,16 +180,16 @@ Objects are marked by name, because the official firewall API has no labels and 
 k8s:<clusterID>/<namespace>/<name>
 ```
 
-IDs are also kept in status, but the marker is authoritative. It survives a cluster rebuild, and status does not.
+The marker survives a cluster rebuild, which status does not.
 
-At startup and on a regular interval, the operator compares marked objects with the existing resources. It reverts drift and removes orphans, but only for its own `clusterID`.
+_Planned:_ at startup and on a regular interval, the operator will compare marked objects with the existing resources, revert drift and remove orphans, but only for its own `clusterID`.
 
 UniFi generates an `Allow Port Forward <name>` firewall policy for each forward. The operator ignores these and any other system or derived policy.
 
-### Conflicts (planned)
+### Conflicts
 
-- **WAN port already forwarded by someone else:** set `Conflict` and change nothing.
-- **Two `PortForward` resources want the same port:** the oldest wins, and the other gets `Conflict`.
+- **WAN port already forwarded by someone else:** set `Conflict` and change nothing. This counts forwards that are disabled or on another WAN too.
+- **Two `PortForward` resources want the same port:** the oldest wins, and the other gets `Conflict`. It keeps the port while its Service is missing.
 - **Port used by a service on the gateway:** not detected. List it in `reservedPorts`.
 
 ### Firewall ordering (planned)
@@ -185,6 +208,7 @@ It compares IPs only, not ports. If another Service has already taken over the I
 
 - UniFi credentials may allow far more than the `Console` allowlist does. Treat the operator as the security boundary, and restrict access to its namespace and Secret.
 - If the operator shares its namespace with other Secrets, set `rbac.secretNames` in the chart. Without it, anyone who can edit a `Console` can point it at any Secret in that namespace.
+- `target.address` can name any address in `portForwards.targets`, including one that a Service in another namespace holds. Select only namespaces that you trust with the whole range.
 - Only network admins should be able to edit `Console` or label namespaces.
 - Give app teams RBAC for `PortForward` and `FirewallPolicy` separately. Permission to open a WAN port is worth granting on its own.
 
@@ -193,14 +217,14 @@ It compares IPs only, not ports. If another Service has already taken over the I
 Based on the [UniFi Network 11.1.65 OpenAPI spec](https://developer.ui.com/network/v11.1.65/openapi.json):
 
 - **Firewall policies:** create, read, update, delete and ordering are all available.
-- **Port forwards:** there are no endpoints, so `PortForward` depends on the older undocumented API (`/proxy/network/api/s/<site>/rest/portforward`). A UniFi update could break it. It stays behind a feature gate until it has proved stable. Create, read, update and delete were tested by hand with an API key on Network 11.1.67, using a disabled forward named with the ownership marker.
+- **Port forwards:** there are no endpoints, so `PortForward` depends on the older undocumented API (`/proxy/network/api/s/<site>/rest/portforward`). A UniFi update could break it. For now the operator only reads from it. Create, read, update and delete were tested by hand with an API key on Network 11.1.67, using a disabled forward named with the ownership marker.
 
 Both sit behind a small internal client interface so that an API change stays contained.
 
 ## Open questions
 
 - [ ] Does a partial `PUT` to a port forward keep the fields it leaves out? If not, updates must send the whole object.
-- [ ] Which WAN should a `PortForward` use on a console with more than one? The API takes a `pfwd_interface` value.
+- [ ] How should a `PortForward` choose a WAN other than the primary? The API takes a `pfwd_interface` value.
 - [ ] How does UniFi assign a zone to a BGP address outside every UniFi network?
 - [ ] Where does UniFi place a newly created policy in the order?
 - [ ] What is the minimum supported UniFi Network version?
@@ -208,7 +232,7 @@ Both sit behind a small internal client interface so that an API change stays co
 ## Roadmap
 
 - [x] **`Console`, read-only:** connect, resolve sites and zones, and report stale forwards.
-- [ ] **`PortForward` in `Observe` mode:** resolve targets, check the allowlist, and report planned changes.
+- [x] **`PortForward` in `Observe` mode:** resolve targets, check the allowlist, and report planned changes.
 - [ ] **`PortForward` in `Enforce` mode:** writes, finalizers, drift correction and orphan cleanup.
 - [ ] **`FirewallPolicy`:** the same engine, plus ordering.
 

@@ -13,6 +13,18 @@ tests:
           content:
             resources: [secrets]
 
+  - it: should only read PortForwards, apart from their status
+    documentSelector:
+      path: kind
+      value: ClusterRole
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: [unifi.ok8.sh]
+            resources: [consoles, portforwards]
+            verbs: [get, list, watch]
+
   - it: should read Secrets in the release namespace
     documentSelector:
       path: kind

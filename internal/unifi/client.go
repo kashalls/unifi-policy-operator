@@ -50,6 +50,8 @@ type PortForward struct {
 	Port          string `json:"dst_port"`
 	TargetAddress string `json:"fwd"`
 	TargetPort    string `json:"fwd_port"`
+	// Interface is the WAN that the forward listens on, such as "wan" or "wan2".
+	Interface string `json:"pfwd_interface"`
 }
 
 // Client talks to one console.

@@ -1,4 +1,5 @@
-// Package console reconciles Console resources. It only reads from the console.
+// Package console reconciles Consoles and the PortForwards that use them. It
+// only reads from the console.
 package console
 
 import (
@@ -18,6 +19,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
@@ -32,7 +34,9 @@ const (
 
 var errCredentials = errors.New("credentials unavailable")
 
-// Reconciler reports the state of a console in the status of its Console.
+// Reconciler reports the state of a console, and what each PortForward on it
+// would change. One pass covers the whole console, so that competing requests
+// are decided together.
 type Reconciler struct {
 	client.Client
 	// SecretReader reads credentials without a cache. A cached client would list
@@ -44,29 +48,37 @@ type Reconciler struct {
 
 // +kubebuilder:rbac:groups=unifi.ok8.sh,resources=consoles,verbs=get;list;watch
 // +kubebuilder:rbac:groups=unifi.ok8.sh,resources=consoles/status,verbs=get;patch;update
-// +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch
+// +kubebuilder:rbac:groups=unifi.ok8.sh,resources=portforwards,verbs=get;list;watch
+// +kubebuilder:rbac:groups=unifi.ok8.sh,resources=portforwards/status,verbs=get;patch;update
+// +kubebuilder:rbac:groups="",resources=namespaces;services,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",namespace=unifi-policy-operator,resources=secrets,verbs=get
 
 // Reconcile reads the console and updates the status.
 func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	forwards, err := r.forwardsOf(ctx, func(forward *unifiv1alpha1.PortForward) bool {
+		return forward.Spec.ConsoleRef.Name == req.Name
+	})
+	if err != nil {
+		return ctrl.Result{}, err
+	}
 	var console unifiv1alpha1.Console
-	if err := r.Get(ctx, req.NamespacedName, &console); err != nil {
-		return ctrl.Result{}, client.IgnoreNotFound(err)
+	if err := r.Get(ctx, req.NamespacedName, &console); apierrors.IsNotFound(err) {
+		return ctrl.Result{}, r.rejectForwards(ctx, req.Name, forwards)
+	} else if err != nil {
+		return ctrl.Result{}, err
 	}
 	original := console.DeepCopy()
 
-	requeue := resyncInterval
-	seen, err := r.observe(ctx, &console)
-	if err != nil {
-		if reason := failureReason(err); reason != "" {
-			log.FromContext(ctx).Error(err, "reading console", "reason", reason)
-			setFailed(&console, reason, err)
-			requeue = retryInterval
-		} else {
-			return ctrl.Result{}, err
-		}
-	} else {
+	seen, err := r.observe(ctx, &console, len(forwards) > 0)
+	reason := failureReason(err)
+	switch {
+	case err == nil:
 		setObserved(&console, seen)
+	case reason != "":
+		log.FromContext(ctx).Error(err, "reading console", "reason", reason)
+		setFailed(&console, reason, err)
+	default:
+		return ctrl.Result{}, err
 	}
 	console.Status.ObservedGeneration = console.Generation
 
@@ -75,7 +87,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			return ctrl.Result{}, client.IgnoreNotFound(err)
 		}
 	}
-	return ctrl.Result{RequeueAfter: requeue}, nil
+
+	if reason != "" {
+		return ctrl.Result{RequeueAfter: retryInterval}, r.suspendForwards(ctx, forwards, reason)
+	}
+	return ctrl.Result{RequeueAfter: resyncInterval}, r.reconcileForwards(ctx, &console, seen, forwards)
 }
 
 // observation is what one pass over the console found.
@@ -83,9 +99,16 @@ type observation struct {
 	version    string
 	sites      []unifiv1alpha1.SiteStatus
 	unresolved []string
+	// forwards holds every port forward on each site, by site name.
+	forwards map[string][]unifi.PortForward
 }
 
-func (r *Reconciler) observe(ctx context.Context, console *unifiv1alpha1.Console) (*observation, error) {
+// observe reads the console. It reads port forwards only if something needs them,
+// because they come from an undocumented API. Requests need them even without
+// allowed targets, so that a forward which is no longer allowed is noticed.
+func (r *Reconciler) observe(
+	ctx context.Context, console *unifiv1alpha1.Console, hasRequests bool,
+) (*observation, error) {
 	apiKey, err := r.apiKey(ctx, console.Spec.CredentialsSecretRef)
 	if err != nil {
 		return nil, err
@@ -107,7 +130,7 @@ func (r *Reconciler) observe(ctx context.Context, console *unifiv1alpha1.Console
 		return nil, &consoleError{err}
 	}
 
-	seen := &observation{version: version}
+	seen := &observation{version: version, forwards: map[string][]unifi.PortForward{}}
 	for _, spec := range console.Spec.Sites {
 		site, err := byName(sites, spec.Name, func(s unifi.Site) string { return s.Name })
 		if err != nil {
@@ -131,11 +154,12 @@ func (r *Reconciler) observe(ctx context.Context, console *unifiv1alpha1.Console
 			}
 		}
 
-		if len(spec.Allow.PortForwards.Targets) > 0 {
+		if hasRequests || len(spec.Allow.PortForwards.Targets) > 0 {
 			forwards, err := api.PortForwards(ctx, site)
 			if err != nil {
 				return nil, &consoleError{err}
 			}
+			seen.forwards[site.Name] = forwards
 			status.StaleForwards, err = staleForwards(forwards, console.Spec.ClusterID, spec.Allow.PortForwards.Targets, serviceIPs)
 			if err != nil {
 				return nil, err
@@ -260,5 +284,11 @@ func zoneNames(pairs []unifiv1alpha1.ZonePair) []string {
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&unifiv1alpha1.Console{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		Watches(&unifiv1alpha1.PortForward{}, handler.EnqueueRequestsFromMapFunc(consoleOfForward),
+			builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		Watches(&corev1.Service{}, handler.EnqueueRequestsFromMapFunc(r.consolesOfService),
+			builder.WithPredicates(serviceTargetChanged)).
+		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.consolesOfNamespace),
+			builder.WithPredicates(predicate.LabelChangedPredicate{})).
 		Complete(r)
 }

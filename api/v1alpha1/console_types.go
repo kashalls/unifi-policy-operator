@@ -90,6 +90,11 @@ type Site struct {
 
 // Allow is an allowlist. Anything it does not name is denied.
 type Allow struct {
+	// Namespaces selects the namespaces whose resources may use the site. None
+	// may if it is left out, and an empty selector allows all of them.
+	// +optional
+	Namespaces *metav1.LabelSelector `json:"namespaces,omitempty"`
+
 	// PortForwards limits port forwards.
 	// +optional
 	PortForwards PortForwardAllow `json:"portForwards,omitempty,omitzero"`
@@ -111,7 +116,27 @@ type PortForwardAllow struct {
 	// +kubebuilder:validation:items:Format=cidr
 	// +optional
 	Targets []string `json:"targets,omitempty"`
+
+	// Ports lists the WAN ports that may be forwarded.
+	// +listType=set
+	// +kubebuilder:validation:MaxItems=64
+	// +optional
+	Ports []PortRange `json:"ports,omitempty"`
+
+	// ReservedPorts lists WAN ports that may never be forwarded, even if ports
+	// includes them. Use it for services on the gateway itself, such as a VPN server.
+	// +listType=set
+	// +kubebuilder:validation:MaxItems=64
+	// +optional
+	ReservedPorts []PortRange `json:"reservedPorts,omitempty"`
 }
+
+// PortRange is a port, such as "443", or an inclusive range, such as "30000-30100".
+//
+// +kubebuilder:validation:MaxLength=11
+// +kubebuilder:validation:Pattern=`^[1-9][0-9]{0,4}(-[1-9][0-9]{0,4})?$`
+// +kubebuilder:validation:XValidation:rule="self.split('-').all(p, int(p) <= 65535) && int(self.split('-')[0]) <= int(self.split('-')[size(self.split('-')) - 1])",message="must be a port up to 65535 or an ascending range"
+type PortRange string
 
 // ZonePair is a direction of traffic between two firewall zones.
 type ZonePair struct {
