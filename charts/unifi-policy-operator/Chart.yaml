@@ -4,8 +4,8 @@ name: unifi-policy-operator
 description: Manage UniFi port forwards and firewall policies from Kubernetes
 type: application
 kubeVersion: ">=1.25.0-0"
-version: 0.1.1 # x-release-please-version
-appVersion: "0.1.1" # x-release-please-version
+version: 0.2.0 # x-release-please-version
+appVersion: "0.2.0" # x-release-please-version
 home: https://github.com/kashalls/unifi-policy-operator
 sources:
   - https://github.com/kashalls/unifi-policy-operator
