@@ -234,7 +234,7 @@ kubectl -n unifi-policy-operator create secret generic unifi --from-literal=apiK
 mise run run
 ```
 
-The repository layout and CI are adapted from [home-operations](https://github.com/home-operations). Releases stay off until the repository is public and has a `BOT_CLIENT_ID` variable and a `BOT_APP_PRIVATE_KEY` secret for release-please.
+The repository layout and CI are adapted from [home-operations](https://github.com/home-operations). Publishing a GitHub release builds and signs the image and chart. For release-please to open release pull requests, the repository needs a `BOT_CLIENT_ID` variable and a `BOT_APP_PRIVATE_KEY` secret.
 
 ## License
 
