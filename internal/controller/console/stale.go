@@ -73,9 +73,12 @@ func staleForwards(
 	return stale, nil
 }
 
+// markerScheme starts the names of the objects that any cluster owns.
+const markerScheme = "k8s:"
+
 // markerPrefix starts the names of the objects that this cluster owns.
 func markerPrefix(clusterID string) string {
-	return "k8s:" + clusterID + "/"
+	return markerScheme + clusterID + "/"
 }
 
 func isOwned(name, clusterID string) bool {

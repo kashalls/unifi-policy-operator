@@ -34,9 +34,9 @@ const (
 
 var errCredentials = errors.New("credentials unavailable")
 
-// Reconciler brings a console in line with its PortForwards, or reports what that
-// would change, depending on the mode. For FirewallPolicies it only reports. One pass
-// covers the whole console, so that competing requests are decided together.
+// Reconciler brings a console in line with what uses it, or reports what that
+// would change, depending on the mode. One pass covers the whole console, so that
+// competing requests are decided together.
 type Reconciler struct {
 	client.Client
 	// SecretReader reads credentials without a cache. A cached client would list
@@ -50,7 +50,7 @@ type Reconciler struct {
 // +kubebuilder:rbac:groups=unifi.ok8.sh,resources=consoles/status,verbs=get;patch;update
 // +kubebuilder:rbac:groups=unifi.ok8.sh,resources=portforwards,verbs=get;list;patch;watch
 // +kubebuilder:rbac:groups=unifi.ok8.sh,resources=portforwards/status,verbs=get;patch;update
-// +kubebuilder:rbac:groups=unifi.ok8.sh,resources=firewallpolicies,verbs=get;list;watch
+// +kubebuilder:rbac:groups=unifi.ok8.sh,resources=firewallpolicies,verbs=get;list;patch;watch
 // +kubebuilder:rbac:groups=unifi.ok8.sh,resources=firewallpolicies/status,verbs=get;patch;update
 // +kubebuilder:rbac:groups="",resources=namespaces;services,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",namespace=unifi-policy-operator,resources=secrets,verbs=get
@@ -68,7 +68,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	var console unifiv1alpha1.Console
 	if err := r.Get(ctx, req.NamespacedName, &console); apierrors.IsNotFound(err) {
 		return ctrl.Result{}, errors.Join(
-			r.rejectForwards(ctx, req.Name, forwards), r.rejectPolicies(ctx, req.Name, policies.active))
+			r.rejectForwards(ctx, req.Name, forwards), r.rejectPolicies(ctx, req.Name, policies))
 	} else if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -94,7 +94,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 	if reason != "" {
 		return ctrl.Result{RequeueAfter: retryInterval}, errors.Join(
-			r.suspendForwards(ctx, forwards, reason), r.suspendPolicies(ctx, policies.active, reason))
+			r.suspendForwards(ctx, forwards, reason), r.suspendPolicies(ctx, policies, reason))
 	}
 	if !done {
 		return ctrl.Result{RequeueAfter: retryInterval}, nil
@@ -119,7 +119,8 @@ func (r *Reconciler) sync(
 	api := unifi.New(console.Spec.URL, apiKey, console.Spec.InsecureSkipTLSVerify)
 	defer api.Close()
 
-	seen, err := observe(ctx, api, console, len(forwards.active)+len(forwards.deleting) > 0, len(policies.active) > 0)
+	seen, err := observe(ctx, api, console,
+		len(forwards.active)+len(forwards.deleting) > 0, len(policies.active)+len(policies.deleting) > 0)
 	if err != nil {
 		return false, err
 	}
@@ -147,12 +148,25 @@ func (r *Reconciler) sync(
 	if err != nil {
 		return false, err
 	}
+	if console.Spec.Mode == unifiv1alpha1.ModeEnforce {
+		stale := findStalePolicies(console.Spec.ClusterID, seen, policies, policyDecisions)
+		policiesDone, err := r.enforcePolicies(
+			ctx, api, console.Spec.ClusterID, seen, stale, policies.active, policyDecisions)
+		if err != nil {
+			return false, err
+		}
+		done = done && policiesDone
+	}
 	for i, d := range policyDecisions {
 		if err := r.setPolicyOutcome(ctx, &policies.active[i], d.outcome); err != nil {
 			return false, err
 		}
 	}
 	released, err := r.release(ctx, console, seen, forwards.deleting)
+	if err != nil {
+		return false, err
+	}
+	policiesReleased, err := r.releasePolicies(ctx, console, seen, policies.deleting)
 	if err != nil {
 		return false, err
 	}
@@ -169,7 +183,7 @@ func (r *Reconciler) sync(
 		site.StalePolicies = policyStatuses(stalePolicies[site.Name])
 	}
 	setObserved(console, seen)
-	return done && released, nil
+	return done && released && policiesReleased, nil
 }
 
 // observation is what one pass over the console found.
@@ -191,6 +205,11 @@ type observation struct {
 // remove forgets a forward that was removed from the console.
 func (o *observation) remove(site, id string) {
 	o.forwards[site] = slices.DeleteFunc(o.forwards[site], func(f unifi.PortForward) bool { return f.ID == id })
+}
+
+// removePolicy forgets a policy that was removed from the console.
+func (o *observation) removePolicy(site, id string) {
+	o.policies[site] = slices.DeleteFunc(o.policies[site], func(p unifi.FirewallPolicy) bool { return p.ID == id })
 }
 
 // zoneID returns the ID of a zone that the spec names, or "" if it was not found.

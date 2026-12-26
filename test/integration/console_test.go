@@ -160,17 +160,20 @@ const (
 )
 
 // fakeConsole serves one site with two zones and three forwards. It fails the
-// test on a write, except to a forward if writable is set.
+// test on a write unless writable is set.
 type fakeConsole struct {
 	*httptest.Server
 	down     atomic.Bool
 	writable atomic.Bool
 	// noPolicies makes requests for firewall policies fail.
 	noPolicies atomic.Bool
+	// hidesDisabled leaves disabled policies out of the order.
+	hidesDisabled atomic.Bool
 
 	mu       sync.Mutex
 	nextID   int
 	forwards []map[string]any
+	// policies are in the order that they apply.
 	policies []map[string]any
 }
 
@@ -287,16 +290,11 @@ func newFakeConsole(t *testing.T) *fakeConsole {
 			w.WriteHeader(http.StatusUnauthorized)
 		case strings.HasPrefix(r.URL.Path, forwardsPath):
 			fake.serveForwards(t, w, r)
+		case strings.HasPrefix(r.URL.Path, policiesPath) && !fake.noPolicies.Load():
+			fake.servePolicies(t, w, r)
 		case r.Method != http.MethodGet:
 			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusMethodNotAllowed)
-		case r.URL.Path == policiesPath && !fake.noPolicies.Load():
-			fake.mu.Lock()
-			defer fake.mu.Unlock()
-			body := map[string]any{"data": fake.policies, "totalCount": len(fake.policies)}
-			if err := json.NewEncoder(w).Encode(body); err != nil {
-				t.Error(err)
-			}
 		case !ok:
 			w.WriteHeader(http.StatusNotFound)
 		default:
@@ -337,10 +335,11 @@ func create(t *testing.T, obj client.Object) {
 		if err := k8s.Delete(context.Background(), obj); client.IgnoreNotFound(err) != nil {
 			t.Error(err)
 		}
-		// A PortForward waits for its Console to remove the forward, so the
-		// Console must not be deleted before it is gone.
-		if _, ok := obj.(*unifiv1alpha1.PortForward); ok {
-			eventually(t, "cleaning up "+obj.GetName(), func() bool { return isGone(t, obj.GetName()) })
+		// These wait for their Console to remove the forward or policy, so the
+		// Console must not be deleted before they are gone.
+		switch obj.(type) {
+		case *unifiv1alpha1.PortForward, *unifiv1alpha1.FirewallPolicy:
+			eventually(t, "cleaning up "+obj.GetName(), func() bool { return isGone(t, obj) })
 		}
 	})
 }

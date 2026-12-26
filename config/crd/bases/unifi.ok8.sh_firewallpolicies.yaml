@@ -36,9 +36,7 @@ spec:
     name: v1alpha1
     schema:
       openAPIV3Schema:
-        description: |-
-          FirewallPolicy asks for a firewall policy on a UniFi console. The operator only
-          reports what it would change, whatever the mode of the Console.
+        description: FirewallPolicy asks for a firewall policy on a UniFi console.
         properties:
           apiVersion:
             description: |-

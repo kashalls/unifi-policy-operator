@@ -23,18 +23,17 @@ import (
 
 // Values in the official UniFi API.
 const (
-	policyAllow        = "ALLOW"
-	policyIPv4         = "IPV4"
-	protocolNamed      = "NAMED_PROTOCOL"
-	protocolPreset     = "PRESET"
-	filterIPAddress    = "IP_ADDRESS"
-	filterIPAddresses  = "IP_ADDRESSES"
-	filterPorts        = "PORTS"
-	matchIPAddress     = "IP_ADDRESS"
-	matchSubnet        = "SUBNET"
-	matchPortNumber    = "PORT_NUMBER"
-	matchPortRange     = "PORT_NUMBER_RANGE"
-	policyNotSupported = "the operator cannot change firewall policies yet"
+	policyAllow       = "ALLOW"
+	policyIPv4        = "IPV4"
+	protocolNamed     = "NAMED_PROTOCOL"
+	protocolPreset    = "PRESET"
+	filterIPAddress   = "IP_ADDRESS"
+	filterIPAddresses = "IP_ADDRESSES"
+	filterPorts       = "PORTS"
+	matchIPAddress    = "IP_ADDRESS"
+	matchSubnet       = "SUBNET"
+	matchPortNumber   = "PORT_NUMBER"
+	matchPortRange    = "PORT_NUMBER_RANGE"
 )
 
 // portRange is an inclusive range of ports.
@@ -47,13 +46,16 @@ type policyDecision struct {
 	name string
 	// have is the policy on the console, or nil if there is none.
 	have *unifi.FirewallPolicy
+	// want is the policy to create, or the one to change have into.
+	want unifi.FirewallPolicy
 }
 
 // policySet is the FirewallPolicies that matter to one console.
 type policySet struct {
-	active []unifiv1alpha1.FirewallPolicy
-	// names holds the namespace/name of every FirewallPolicy in the cluster that is
-	// not being deleted, for the same reason as in forwardSet.
+	active   []unifiv1alpha1.FirewallPolicy
+	deleting []unifiv1alpha1.FirewallPolicy
+	// names holds the namespace/name of every FirewallPolicy in the cluster, apart
+	// from those in deleting, for the same reason as in forwardSet.
 	names map[string]bool
 }
 
@@ -64,11 +66,13 @@ func (r *Reconciler) loadPolicies(ctx context.Context, consoleName string) (*pol
 	}
 	set := &policySet{names: map[string]bool{}}
 	for _, policy := range list.Items {
-		if !policy.DeletionTimestamp.IsZero() {
+		mine := policy.Spec.ConsoleRef.Name == consoleName
+		if mine && !policy.DeletionTimestamp.IsZero() {
+			set.deleting = append(set.deleting, policy)
 			continue
 		}
 		set.names[policy.Namespace+"/"+policy.Name] = true
-		if policy.Spec.ConsoleRef.Name == consoleName {
+		if mine {
 			set.active = append(set.active, policy)
 		}
 	}
@@ -143,9 +147,15 @@ func (r *Reconciler) setPolicyOutcome(ctx context.Context, policy *unifiv1alpha1
 }
 
 // rejectPolicies reports that the console of the policies does not exist.
-func (r *Reconciler) rejectPolicies(ctx context.Context, name string, policies []unifiv1alpha1.FirewallPolicy) error {
-	for i := range policies {
-		if err := r.setPolicyOutcome(ctx, &policies[i], consoleNotFound(name)); err != nil {
+func (r *Reconciler) rejectPolicies(ctx context.Context, name string, set *policySet) error {
+	missing := consoleNotFound(name)
+	for i := range set.active {
+		if err := r.setPolicyOutcome(ctx, &set.active[i], missing); err != nil {
+			return err
+		}
+	}
+	for i := range set.deleting {
+		if err := r.blockPolicyDeletion(ctx, &set.deleting[i], missing.message); err != nil {
 			return err
 		}
 	}
@@ -154,9 +164,8 @@ func (r *Reconciler) rejectPolicies(ctx context.Context, name string, policies [
 
 // suspendPolicies reports that the console could not be read, and keeps the last
 // decision.
-func (r *Reconciler) suspendPolicies(
-	ctx context.Context, policies []unifiv1alpha1.FirewallPolicy, reason string,
-) error {
+func (r *Reconciler) suspendPolicies(ctx context.Context, set *policySet, reason string) error {
+	policies := slices.Concat(set.active, set.deleting)
 	for i := range policies {
 		policy := &policies[i]
 		if err := r.updatePolicy(ctx, policy, func(status *unifiv1alpha1.FirewallPolicyStatus) {
@@ -205,16 +214,7 @@ func decidePolicy(
 	d.site = site.Name
 
 	name := markerPrefix(console.Spec.ClusterID) + policy.Namespace + "/" + policy.Name
-	// UniFi derives policies from others, for example for return traffic. Those are
-	// not the operator's, whatever they are called.
-	existing := slices.IndexFunc(seen.policies[site.Name], func(p unifi.FirewallPolicy) bool {
-		return p.Name == name && p.Metadata.Origin == unifi.OriginUser
-	})
-	d.name = name
-	if existing >= 0 {
-		have := seen.policies[site.Name][existing]
-		d.have = &have
-	}
+	d.name, d.have = name, findPolicy(seen.policies[site.Name], name)
 
 	want, err := admitPolicy(seen, site, policy, namespaceLabels, &d.outcome)
 	if err != nil {
@@ -223,23 +223,43 @@ func decidePolicy(
 	if d.reason != unifiv1alpha1.ReasonAccepted {
 		if d.have != nil {
 			d.action = unifiv1alpha1.ActionDelete
-			d.plan = fmt.Sprintf("Would delete %q, but %s", name, policyNotSupported)
+			d.plan = fmt.Sprintf("Would delete %q", name)
 		}
 		return d, nil
 	}
 
 	want.Name = name
+	// The API rejects a filter with duplicates, which addresses and ports that are
+	// written in different ways can lead to.
+	d.want = canonical(want)
 	if d.have == nil {
 		d.action = unifiv1alpha1.ActionCreate
-		d.plan = fmt.Sprintf("Would create %q: %s, but %s", name, describePolicy(policy), policyNotSupported)
+		d.plan = fmt.Sprintf("Would create %q: %s", name, describePolicy(policy))
 		return d, nil
 	}
-	want.ID, want.Metadata = d.have.ID, d.have.Metadata
-	if !equality.Semantic.DeepEqual(canonical(*d.have), canonical(want)) {
+	d.want.ID, d.want.Metadata = d.have.ID, d.have.Metadata
+	if !matches(*d.have, d.want) {
 		d.action = unifiv1alpha1.ActionUpdate
-		d.plan = fmt.Sprintf("Would update %q to: %s, but %s", name, describePolicy(policy), policyNotSupported)
+		d.plan = fmt.Sprintf("Would update %q to: %s", name, describePolicy(policy))
 	}
 	return d, nil
+}
+
+// findPolicy returns a copy of the policy with the name, or nil. UniFi derives policies
+// from others, for example for return traffic. Those are not the operator's, whatever
+// they are called.
+func findPolicy(policies []unifi.FirewallPolicy, name string) *unifi.FirewallPolicy {
+	for _, policy := range policies {
+		if policy.Name == name && policy.Metadata.Origin == unifi.OriginUser {
+			return &policy
+		}
+	}
+	return nil
+}
+
+// matches reports whether two policies do the same to the same traffic.
+func matches(a, b unifi.FirewallPolicy) bool {
+	return equality.Semantic.DeepEqual(canonical(a), canonical(b))
 }
 
 // admitPolicy checks a policy against the allowlist and sets the reason and

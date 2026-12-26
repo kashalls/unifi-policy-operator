@@ -2,9 +2,9 @@
 
 Manage UniFi port forwards and firewall policies from Kubernetes.
 
-> **Status: early development.** `Console` and `PortForward` work. The operator only reports what it
-> would change until you set `mode: Enforce` on the `Console`. For `FirewallPolicy` it only reports, in
-> either mode. Parts of this document marked _planned_ describe the design, not the code.
+> **Status: early development.** The operator only reports what it would change until you set
+> `mode: Enforce` on the `Console`. Writing firewall policies has not been tested against a real console
+> yet, see [UniFi API support](#unifi-api-support).
 
 The network stays yours, and the cluster gets control of a slice you define.
 
@@ -27,11 +27,11 @@ The operator ties each port forward to its Service. When the Service goes away, 
 
 All kinds are in the `unifi.ok8.sh` API group.
 
-| Kind             | Scope      | UniFi API           | Status       |
-| ---------------- | ---------- | ------------------- | ------------ |
-| `Console`        | Cluster    | Both                | Works        |
-| `PortForward`    | Namespaced | Older, undocumented | Works        |
-| `FirewallPolicy` | Namespaced | Official            | Only reports |
+| Kind             | Scope      | UniFi API           | Status                       |
+| ---------------- | ---------- | ------------------- | ---------------------------- |
+| `Console`        | Cluster    | Both                | Works                        |
+| `PortForward`    | Namespaced | Older, undocumented | Works                        |
+| `FirewallPolicy` | Namespaced | Official            | Not tested on a real console |
 
 Not in scope: networks, Wi-Fi, devices, DNS (use ExternalDNS), the legacy non-zone firewall, and the UniFi cloud connector.
 
@@ -71,8 +71,8 @@ spec:
 ```
 
 - `insecureSkipTLSVerify`: consoles ship with a self-signed certificate, so most need this. Anyone who can intercept the connection can then read the API key. Leave it out if your console has a trusted certificate.
-- `mode`: applies to port forwards. `Observe` (default) reports planned changes in status and never writes to the console. `Enforce` makes them. Before you switch, check that every planned change is one you want, and that `StaleForwards` lists no leftovers you want to keep.
-- `clusterID`: must be unique among clusters sharing a console, because it is part of the ownership marker. In `Enforce` mode, two clusters with the same ID remove each other's forwards. If you change it, the operator no longer recognizes the forwards it made under the old one.
+- `mode`: `Observe` (default) reports planned changes in status and never writes to the console. `Enforce` makes them. Before you switch, check that every planned change is one you want, and that `StaleForwards` and `StalePolicies` list no leftovers you want to keep.
+- `clusterID`: must be unique among clusters sharing a console, because it is part of the ownership marker. In `Enforce` mode, two clusters with the same ID remove each other's forwards and policies. If you change it, the operator no longer recognizes those it made under the old one.
 - `credentialsSecretRef`: a Secret in the operator's namespace holding a local UniFi API key, under `apiKey` unless `key` says otherwise. The operator gets only the Secret named here and never lists or watches others. It cannot read Secrets in other namespaces, so a `Console` cannot be used to send one to a URL of its choosing. A changed key is picked up within five minutes. Username and password login is not supported.
 - `sites`: a console can have several. Sites that are not listed are off limits. Names must match UniFi exactly, and a name used twice is an error.
 - `namespaces`: a label selector for the namespaces that may use the site. None may if it is left out, and `{}` allows all of them.
@@ -150,8 +150,6 @@ spec:
     ports: ["80"]
 ```
 
-The operator only reports the policies it would create, update or delete, even in `Enforce` mode.
-
 `source.addresses` can be left out to match the whole zone. Destination addresses and ports are required. Addresses are IPv4, and `protocol` is `TCP`, `UDP` or `TCP_UDP`. UniFi sees the address that the traffic leaves the cluster with, which is usually the node's.
 
 `Allow` is the only action. Removing an allow rule closes access, but removing a block rule opens it, which would break the fail-closed principle.
@@ -162,10 +160,12 @@ NAMESPACE       NAME         PROTOCOL   FROM   TO    ACCEPTED   PLAN     AGE
 observability   scrape-iot   TCP        Dmz    IoT   Accepted   Create   5s
 ```
 
-| Condition    | True                                       | False                                                                             | Unknown                       |
-| ------------ | ------------------------------------------ | --------------------------------------------------------------------------------- | ----------------------------- |
-| `Accepted`   | The request is allowed and its zones exist | See the reason: `ConsoleNotFound`, `SiteNotFound`, `NotAllowed` or `ZoneNotFound` |                               |
-| `Programmed` | The console matches the request            | `ObserveOnly` with the planned change, or `NotAccepted`                           | The console could not be read |
+| Condition    | True                                       | False                                                                                       | Unknown                       |
+| ------------ | ------------------------------------------ | ------------------------------------------------------------------------------------------- | ----------------------------- |
+| `Accepted`   | The request is allowed and its zones exist | See the reason: `ConsoleNotFound`, `SiteNotFound`, `NotAllowed` or `ZoneNotFound`           |                               |
+| `Programmed` | The console matches the request            | `ObserveOnly` with the planned change, `ProgrammingFailed` with the error, or `NotAccepted` | The console could not be read |
+
+`Programmed` does not mean that the traffic gets through, because one of your own block rules may still stop it.
 
 A policy matches if everything that affects traffic is the same, including its schedule. Its description and logging settings are ignored. An existing policy without the ownership marker is not reported, even if it blocks or already allows the same traffic.
 
@@ -194,6 +194,10 @@ In `Observe` mode, a deleted `PortForward` goes away at once and its forward sta
 
 An update changes only the name, state, protocol, ports, target and WAN of a forward. Other settings, such as a source restriction added in UniFi, are kept.
 
+### FirewallPolicy lifecycle
+
+The same goes for firewall policies: a policy is removed when its request is deleted or no longer allowed, a refused change is retried every minute, and a deletion waits until the console can be reached. An update keeps only the description and the logging settings. A policy that moves to other zones is removed and created again.
+
 ### Ownership
 
 Objects are marked by name, because the official firewall API has no labels and cannot filter on description:
@@ -204,11 +208,11 @@ k8s:<clusterID>/<namespace>/<name>
 
 The marker survives a cluster rebuild, which status does not.
 
-Every five minutes, and whenever something changes, the operator compares marked forwards with the `PortForward`s in the cluster. In `Enforce` mode it reverts drift, and it removes forwards that have no `PortForward`, but only those with its own `clusterID`. Just before each update or removal it reads the forward again, and leaves it alone if it was renamed.
+Every five minutes, and whenever something changes, the operator compares marked forwards and policies with the `PortForward`s and `FirewallPolicy`s in the cluster. In `Enforce` mode it reverts drift, and it removes those that nothing in the cluster asks for, but only with its own `clusterID`. Just before each update or removal it reads the forward again, and leaves it alone if it was renamed.
 
 To hand an existing forward over to the operator, rename it to its marker. To take one back, delete the `PortForward` in `Observe` mode, then rename the forward.
 
-After a cluster rebuild, `Enforce` mode removes forwards until their `PortForward` and Service are back. To avoid that, start with `Observe`.
+After a cluster rebuild, `Enforce` mode removes forwards and policies until the resources that ask for them are back. To avoid that, start with `Observe`.
 
 UniFi generates an `Allow Port Forward <name>` firewall policy for each forward, and one for the return traffic of an allow policy. The operator ignores these and any other system or derived policy.
 
@@ -218,9 +222,11 @@ UniFi generates an `Allow Port Forward <name>` firewall policy for each forward,
 - **Two `PortForward` resources want the same port:** the oldest wins, and the other gets `Conflict`. It keeps the port while its Service is missing.
 - **Port used by a service on the gateway:** not detected. List it in `reservedPorts`.
 
-### Firewall ordering (planned)
+### Firewall ordering
 
-The operator places its policies after the user's own, so an existing block rule still wins.
+In `Enforce` mode, the operator places its policies after your own, so an existing block rule still wins, and before UniFi's own. Your policies keep their order. It checks the order whenever it checks the policies, but in `Observe` mode it does not report a wrong one.
+
+A new policy is created disabled, and is only enabled once it is in order. If the console does not list it in the order, it stays disabled with `ProgrammingFailed`.
 
 The UniFi API reorders a zone pair by replacing the full list, and its spec shows no version check. The operator re-reads the list just before writing and writes only if the order is wrong. This narrows the race with a simultaneous UI edit but does not remove it.
 
@@ -232,7 +238,7 @@ It compares IPs only, not ports. If another Service has already taken over the I
 
 ### Stale policies
 
-`Console` status also lists firewall policies with this cluster's marker but no `FirewallPolicy`. Policies without the marker are never listed. The operator reads policies only if a site has `zonePairs` or a `FirewallPolicy` uses the `Console`, so that consoles without zone-based firewalls keep working.
+`Console` status also lists firewall policies with this cluster's marker but no `FirewallPolicy`. `Enforce` mode removes them. Policies without the marker are never listed. The operator reads policies only if a site has `zonePairs` or a `FirewallPolicy` uses the `Console`, so that consoles without zone-based firewalls keep working.
 
 ## Security
 
@@ -246,7 +252,7 @@ It compares IPs only, not ports. If another Service has already taken over the I
 
 Based on the [UniFi Network 11.1.65 OpenAPI spec](https://developer.ui.com/network/v11.1.65/openapi.json):
 
-- **Firewall policies:** create, read, update, delete and ordering are all available.
+- **Firewall policies:** create, read, update, delete and ordering are all available. The writes follow the spec, but have only been tested against a fake console.
 - **Port forwards:** there are no endpoints, so `PortForward` depends on the older undocumented API (`/proxy/network/api/s/<site>/rest/portforward`). A UniFi update could break it. Create, read, update and delete were tested by hand with an API key on Network 11.1.67, using a disabled forward named with the ownership marker.
 
 Both sit behind a small internal client interface so that an API change stays contained.
@@ -255,7 +261,7 @@ Both sit behind a small internal client interface so that an API change stays co
 
 - [ ] How should a `PortForward` choose a WAN other than the primary? The API takes a `pfwd_interface` value.
 - [ ] How does UniFi assign a zone to a BGP address outside every UniFi network?
-- [ ] Where does UniFi place a newly created policy in the order?
+- [ ] Does UniFi list disabled policies in the order? If not, no policy gets enabled.
 - [ ] Does UniFi return a firewall policy the way it was sent? The spec lists protocol names in both upper and lower case.
 - [ ] What is the minimum supported UniFi Network version?
 
@@ -265,7 +271,8 @@ Both sit behind a small internal client interface so that an API change stays co
 - [x] **`PortForward` in `Observe` mode:** resolve targets, check the allowlist, and report planned changes.
 - [x] **`PortForward` in `Enforce` mode:** writes, finalizers, drift correction and orphan cleanup.
 - [x] **`FirewallPolicy` in `Observe` mode:** check the allowlist, resolve zones, and report planned changes.
-- [ ] **`FirewallPolicy` in `Enforce` mode:** the same engine as port forwards, plus ordering.
+- [x] **`FirewallPolicy` in `Enforce` mode:** writes, finalizers, orphan cleanup and ordering.
+- [ ] **Test `FirewallPolicy` writes on a real console.**
 
 Later, if needed: cross-namespace targets through `ReferenceGrant`, and `ACLRule`, which the official API already supports.
 

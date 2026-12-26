@@ -2,6 +2,7 @@ package console
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 
@@ -256,6 +257,47 @@ func TestFindStalePolicies(t *testing.T) {
 			}}, &policySet{names: tt.names}, decisions)
 			if (len(got["Default"]) == 1) != tt.want {
 				t.Errorf("stale = %+v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestDecidePolicyWantsNoDuplicates(t *testing.T) {
+	f := newPolicyFixture()
+	f.policy.Spec.Destination.Addresses = []unifiv1alpha1.IPv4Range{"10.60.0.7/25", "10.60.0.0/25"}
+	f.policy.Spec.Destination.Ports = []unifiv1alpha1.PortRange{"80", "80-80"}
+	filter := f.decide(t).want.Destination.TrafficFilter
+	if len(filter.IPAddressFilter.Items) != 1 || len(filter.PortFilter.Items) != 1 {
+		t.Errorf("addresses = %+v, ports = %+v, want one of each", filter.IPAddressFilter.Items, filter.PortFilter.Items)
+	}
+}
+
+func TestOrderPolicies(t *testing.T) {
+	names := map[string]string{
+		"block": "Block all", "allow": "Allow some",
+		"mine": "k8s:lab/ns/a", "mine2": "k8s:lab/ns/b", "theirs": "k8s:lab2/ns/a",
+	}
+	tests := map[string]struct {
+		before, after         []string
+		wantBefore, wantAfter []string
+	}{
+		"none":                  {},
+		"in order":              {before: []string{"block", "mine"}, wantBefore: []string{"block", "mine"}},
+		"in front of a block":   {before: []string{"mine", "block", "allow"}, wantBefore: []string{"block", "allow", "mine"}},
+		"keeps relative orders": {before: []string{"mine2", "allow", "mine", "block"}, wantBefore: []string{"allow", "block", "mine2", "mine"}},
+		"unknown policy":        {before: []string{"mine", "new"}, wantBefore: []string{"new", "mine"}},
+		"after UniFi's own": {
+			before: []string{"block"}, after: []string{"allow", "mine", "theirs"},
+			wantBefore: []string{"block", "mine"}, wantAfter: []string{"allow", "theirs"},
+		},
+		"leaves the other cluster in front": {before: []string{"block", "theirs", "mine"}, wantBefore: []string{"block", "theirs", "mine"}},
+		"leaves the other cluster behind":   {before: []string{"block", "mine", "theirs"}, wantBefore: []string{"block", "mine", "theirs"}},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			got := orderPolicies(unifi.PolicyOrder{BeforeSystem: tt.before, AfterSystem: tt.after}, names, "lab")
+			if !slices.Equal(got.BeforeSystem, tt.wantBefore) || !slices.Equal(got.AfterSystem, tt.wantAfter) {
+				t.Errorf("got %+v, want %v and %v", got, tt.wantBefore, tt.wantAfter)
 			}
 		})
 	}

@@ -50,7 +50,7 @@ func (r *Reconciler) enforce(
 				continue
 			}
 			if d.reason == unifiv1alpha1.ReasonAccepted {
-				if err := r.addFinalizer(ctx, requests[i].forward); err != nil {
+				if err := r.addFinalizer(ctx, requests[i].forward, finalizer); err != nil {
 					return false, err
 				}
 			}
@@ -132,7 +132,7 @@ func (r *Reconciler) release(
 				continue
 			}
 		}
-		if err := r.removeFinalizer(ctx, forward); err != nil {
+		if err := r.removeFinalizer(ctx, forward, finalizer); err != nil {
 			return false, err
 		}
 	}
@@ -143,34 +143,40 @@ func (r *Reconciler) release(
 func (r *Reconciler) blockDeletion(ctx context.Context, forward *unifiv1alpha1.PortForward, why string) error {
 	return r.updateForward(ctx, forward, func(status *unifiv1alpha1.PortForwardStatus) {
 		status.PlannedAction = unifiv1alpha1.ActionDelete
-		meta.SetStatusCondition(&status.Conditions, metav1.Condition{
-			Type: unifiv1alpha1.ConditionProgrammed, Status: metav1.ConditionFalse,
-			Reason:             unifiv1alpha1.ReasonProgrammingFailed,
-			Message:            "Deletion is waiting for the forward to be removed: " + why,
-			ObservedGeneration: forward.Generation,
-		})
+		meta.SetStatusCondition(&status.Conditions, deletionWaits("forward", why, forward.Generation))
 	})
 }
 
-func (r *Reconciler) addFinalizer(ctx context.Context, forward *unifiv1alpha1.PortForward) error {
-	return r.patchFinalizers(ctx, forward, controllerutil.AddFinalizer)
+// deletionWaits is the Programmed condition of a deleted request whose object, a forward
+// or a policy, is not off the console yet.
+func deletionWaits(object, why string, generation int64) metav1.Condition {
+	return metav1.Condition{
+		Type: unifiv1alpha1.ConditionProgrammed, Status: metav1.ConditionFalse,
+		Reason:             unifiv1alpha1.ReasonProgrammingFailed,
+		Message:            fmt.Sprintf("Deletion is waiting for the %s to be removed: %s", object, why),
+		ObservedGeneration: generation,
+	}
 }
 
-func (r *Reconciler) removeFinalizer(ctx context.Context, forward *unifiv1alpha1.PortForward) error {
-	return client.IgnoreNotFound(r.patchFinalizers(ctx, forward, controllerutil.RemoveFinalizer))
+func (r *Reconciler) addFinalizer(ctx context.Context, object client.Object, name string) error {
+	return r.patchFinalizers(ctx, object, name, controllerutil.AddFinalizer)
+}
+
+func (r *Reconciler) removeFinalizer(ctx context.Context, object client.Object, name string) error {
+	return client.IgnoreNotFound(r.patchFinalizers(ctx, object, name, controllerutil.RemoveFinalizer))
 }
 
 func (r *Reconciler) patchFinalizers(
-	ctx context.Context, forward *unifiv1alpha1.PortForward, change func(client.Object, string) bool,
+	ctx context.Context, object client.Object, name string, change func(client.Object, string) bool,
 ) error {
-	original := forward.DeepCopy()
-	if !change(forward, finalizer) {
+	original, ok := object.DeepCopyObject().(client.Object)
+	if !ok || !change(object, name) {
 		return nil
 	}
 	// A merge patch replaces the whole list, so it must not be based on an old one.
 	patch := client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})
-	if err := r.Patch(ctx, forward, patch); err != nil {
-		return fmt.Errorf("console: finalizer of PortForward %s/%s: %w", forward.Namespace, forward.Name, err)
+	if err := r.Patch(ctx, object, patch); err != nil {
+		return fmt.Errorf("console: finalizer %s of %s/%s: %w", name, object.GetNamespace(), object.GetName(), err)
 	}
 	return nil
 }

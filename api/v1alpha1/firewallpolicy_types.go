@@ -99,8 +99,7 @@ type FirewallPolicyStatus struct {
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }
 
-// FirewallPolicy asks for a firewall policy on a UniFi console. The operator only
-// reports what it would change, whatever the mode of the Console.
+// FirewallPolicy asks for a firewall policy on a UniFi console.
 //
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
