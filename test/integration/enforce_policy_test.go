@@ -374,8 +374,8 @@ func TestRefusedPolicyDoesNotStopOthers(t *testing.T) {
 	waitForPolicy(t, "policy-works", unifiv1alpha1.ConditionProgrammed, unifiv1alpha1.ReasonInSync)
 }
 
-// It is not known whether UniFi lists disabled policies in the order. If it does not, the
-// operator cannot tell where a policy would end up, and must not enable it.
+// If the console does not list a disabled policy in the order, the operator cannot tell
+// where it would end up, and must not enable it.
 func TestPolicyMissingFromTheOrderStaysDisabled(t *testing.T) {
 	fake := newFakeConsole(t)
 	fake.writable.Store(true)

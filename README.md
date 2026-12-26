@@ -252,7 +252,7 @@ It compares IPs only, not ports. If another Service has already taken over the I
 
 Based on the [UniFi Network 11.1.65 OpenAPI spec](https://developer.ui.com/network/v11.1.65/openapi.json):
 
-- **Firewall policies:** create, read, update, delete and ordering are all available. The writes follow the spec, but have only been tested against a fake console.
+- **Firewall policies:** create, read, update, delete and ordering are all available. The writes follow the spec, but have only been tested against a fake console. On a real one, a new disabled policy was listed last in the order and could be moved.
 - **Port forwards:** there are no endpoints, so `PortForward` depends on the older undocumented API (`/proxy/network/api/s/<site>/rest/portforward`). A UniFi update could break it. Create, read, update and delete were tested by hand with an API key on Network 11.1.67, using a disabled forward named with the ownership marker.
 
 Both sit behind a small internal client interface so that an API change stays contained.
@@ -261,7 +261,6 @@ Both sit behind a small internal client interface so that an API change stays co
 
 - [ ] How should a `PortForward` choose a WAN other than the primary? The API takes a `pfwd_interface` value.
 - [ ] How does UniFi assign a zone to a BGP address outside every UniFi network?
-- [ ] Does UniFi list disabled policies in the order? If not, no policy gets enabled.
 - [ ] Does UniFi return a firewall policy the way it was sent? The spec lists protocol names in both upper and lower case.
 - [ ] What is the minimum supported UniFi Network version?
 
