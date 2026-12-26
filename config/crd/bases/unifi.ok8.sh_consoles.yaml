@@ -412,6 +412,32 @@ spec:
                       x-kubernetes-list-map-keys:
                       - id
                       x-kubernetes-list-type: map
+                    stalePolicies:
+                      description: |-
+                        StalePolicies lists firewall policies with this cluster's marker that no
+                        FirewallPolicy accounts for.
+                      items:
+                        description: PolicyStatus describes a firewall policy found
+                          on the console.
+                        properties:
+                          enabled:
+                            description: Enabled reports whether the policy is active.
+                            type: boolean
+                          id:
+                            description: ID of the policy in the UniFi API.
+                            type: string
+                          name:
+                            description: Name of the policy.
+                            type: string
+                        required:
+                        - enabled
+                        - id
+                        - name
+                        type: object
+                      type: array
+                      x-kubernetes-list-map-keys:
+                      - id
+                      x-kubernetes-list-type: map
                     zones:
                       description: Zones lists the zones named in the spec that were
                         found.

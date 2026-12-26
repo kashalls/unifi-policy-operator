@@ -40,37 +40,97 @@ const (
 // portRange is an inclusive range of ports.
 type portRange struct{ first, last int }
 
-// loadPolicies lists the FirewallPolicies that use the console, leaving out any
-// being deleted.
-func (r *Reconciler) loadPolicies(ctx context.Context, consoleName string) ([]unifiv1alpha1.FirewallPolicy, error) {
+// policyDecision is the outcome for one FirewallPolicy.
+type policyDecision struct {
+	outcome
+	// name is the marked name of the policy on the console.
+	name string
+	// have is the policy on the console, or nil if there is none.
+	have *unifi.FirewallPolicy
+}
+
+// policySet is the FirewallPolicies that matter to one console.
+type policySet struct {
+	active []unifiv1alpha1.FirewallPolicy
+	// names holds the namespace/name of every FirewallPolicy in the cluster that is
+	// not being deleted, for the same reason as in forwardSet.
+	names map[string]bool
+}
+
+func (r *Reconciler) loadPolicies(ctx context.Context, consoleName string) (*policySet, error) {
 	var list unifiv1alpha1.FirewallPolicyList
 	if err := r.List(ctx, &list); err != nil {
 		return nil, fmt.Errorf("console: listing FirewallPolicies: %w", err)
 	}
-	return slices.DeleteFunc(list.Items, func(p unifiv1alpha1.FirewallPolicy) bool {
-		return p.Spec.ConsoleRef.Name != consoleName || !p.DeletionTimestamp.IsZero()
-	}), nil
+	set := &policySet{names: map[string]bool{}}
+	for _, policy := range list.Items {
+		if !policy.DeletionTimestamp.IsZero() {
+			continue
+		}
+		set.names[policy.Namespace+"/"+policy.Name] = true
+		if policy.Spec.ConsoleRef.Name == consoleName {
+			set.active = append(set.active, policy)
+		}
+	}
+	return set, nil
 }
 
-// reportPolicies sets the status of each FirewallPolicy to what it would change.
-func (r *Reconciler) reportPolicies(
+// planPolicies decides what each FirewallPolicy needs. The results are in the same
+// order.
+func (r *Reconciler) planPolicies(
 	ctx context.Context, console *unifiv1alpha1.Console, seen *observation, policies []unifiv1alpha1.FirewallPolicy,
-) error {
+) ([]policyDecision, error) {
+	decisions := make([]policyDecision, 0, len(policies))
 	for i := range policies {
 		policy := &policies[i]
 		var namespace corev1.Namespace
 		if err := r.Get(ctx, types.NamespacedName{Name: policy.Namespace}, &namespace); err != nil {
-			return fmt.Errorf("console: reading Namespace %s: %w", policy.Namespace, err)
+			return nil, fmt.Errorf("console: reading Namespace %s: %w", policy.Namespace, err)
 		}
-		result, err := decidePolicy(console, seen, policy, namespace.Labels)
+		d, err := decidePolicy(console, seen, policy, namespace.Labels)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		if err := r.setPolicyOutcome(ctx, policy, result); err != nil {
-			return err
+		decisions = append(decisions, d)
+	}
+	return decisions, nil
+}
+
+// findStalePolicies returns the policies with this cluster's marker that no
+// FirewallPolicy accounts for, by site name.
+func findStalePolicies(
+	clusterID string, seen *observation, set *policySet, decisions []policyDecision,
+) map[string][]unifi.FirewallPolicy {
+	type key struct{ site, name string }
+	kept := map[key]string{}
+	for _, d := range decisions {
+		if d.have != nil {
+			kept[key{d.site, d.name}] = d.have.ID
 		}
 	}
-	return nil
+	stale := map[string][]unifi.FirewallPolicy{}
+	for site, existing := range seen.policies {
+		for _, policy := range existing {
+			owner, owned := strings.CutPrefix(policy.Name, markerPrefix(clusterID))
+			if !owned || policy.Metadata.Origin != unifi.OriginUser {
+				continue
+			}
+			id, decided := kept[key{site, policy.Name}]
+			if (decided && id != policy.ID) || (!decided && !set.names[owner]) {
+				stale[site] = append(stale[site], policy)
+			}
+		}
+	}
+	return stale
+}
+
+func policyStatuses(policies []unifi.FirewallPolicy) []unifiv1alpha1.PolicyStatus {
+	statuses := make([]unifiv1alpha1.PolicyStatus, 0, len(policies))
+	for _, policy := range policies {
+		statuses = append(statuses, unifiv1alpha1.PolicyStatus{ID: policy.ID, Name: policy.Name, Enabled: policy.Enabled})
+	}
+	slices.SortFunc(statuses, func(a, b unifiv1alpha1.PolicyStatus) int { return cmp.Compare(a.ID, b.ID) })
+	return statuses
 }
 
 func (r *Reconciler) setPolicyOutcome(ctx context.Context, policy *unifiv1alpha1.FirewallPolicy, o outcome) error {
@@ -135,14 +195,14 @@ func consoleOfPolicy(_ context.Context, object client.Object) []reconcile.Reques
 func decidePolicy(
 	console *unifiv1alpha1.Console, seen *observation, policy *unifiv1alpha1.FirewallPolicy,
 	namespaceLabels map[string]string,
-) (outcome, error) {
-	o := outcome{action: unifiv1alpha1.ActionNone}
+) (policyDecision, error) {
+	d := policyDecision{outcome: outcome{action: unifiv1alpha1.ActionNone}}
 	site, message := findSite(console, seen, policy.Spec.ConsoleRef.Site)
 	if site == nil {
-		o.reason, o.message = unifiv1alpha1.ReasonSiteNotFound, message
-		return o, nil
+		d.reason, d.message = unifiv1alpha1.ReasonSiteNotFound, message
+		return d, nil
 	}
-	o.site = site.Name
+	d.site = site.Name
 
 	name := markerPrefix(console.Spec.ClusterID) + policy.Namespace + "/" + policy.Name
 	// UniFi derives policies from others, for example for return traffic. Those are
@@ -150,32 +210,36 @@ func decidePolicy(
 	existing := slices.IndexFunc(seen.policies[site.Name], func(p unifi.FirewallPolicy) bool {
 		return p.Name == name && p.Metadata.Origin == unifi.OriginUser
 	})
-
-	want, err := admitPolicy(seen, site, policy, namespaceLabels, &o)
-	if err != nil {
-		return o, err
+	d.name = name
+	if existing >= 0 {
+		have := seen.policies[site.Name][existing]
+		d.have = &have
 	}
-	if o.reason != unifiv1alpha1.ReasonAccepted {
-		if existing >= 0 {
-			o.action = unifiv1alpha1.ActionDelete
-			o.plan = fmt.Sprintf("Would delete %q, but %s", name, policyNotSupported)
+
+	want, err := admitPolicy(seen, site, policy, namespaceLabels, &d.outcome)
+	if err != nil {
+		return d, err
+	}
+	if d.reason != unifiv1alpha1.ReasonAccepted {
+		if d.have != nil {
+			d.action = unifiv1alpha1.ActionDelete
+			d.plan = fmt.Sprintf("Would delete %q, but %s", name, policyNotSupported)
 		}
-		return o, nil
+		return d, nil
 	}
 
 	want.Name = name
-	if existing < 0 {
-		o.action = unifiv1alpha1.ActionCreate
-		o.plan = fmt.Sprintf("Would create %q: %s, but %s", name, describePolicy(policy), policyNotSupported)
-		return o, nil
+	if d.have == nil {
+		d.action = unifiv1alpha1.ActionCreate
+		d.plan = fmt.Sprintf("Would create %q: %s, but %s", name, describePolicy(policy), policyNotSupported)
+		return d, nil
 	}
-	have := seen.policies[site.Name][existing]
-	want.ID, want.Metadata = have.ID, have.Metadata
-	if !equality.Semantic.DeepEqual(canonical(have), canonical(want)) {
-		o.action = unifiv1alpha1.ActionUpdate
-		o.plan = fmt.Sprintf("Would update %q to: %s, but %s", name, describePolicy(policy), policyNotSupported)
+	want.ID, want.Metadata = d.have.ID, d.have.Metadata
+	if !equality.Semantic.DeepEqual(canonical(*d.have), canonical(want)) {
+		d.action = unifiv1alpha1.ActionUpdate
+		d.plan = fmt.Sprintf("Would update %q to: %s, but %s", name, describePolicy(policy), policyNotSupported)
 	}
-	return o, nil
+	return d, nil
 }
 
 // admitPolicy checks a policy against the allowlist and sets the reason and
