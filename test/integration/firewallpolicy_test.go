@@ -55,17 +55,13 @@ func waitForPolicy(t *testing.T, name, condition, reason string) *unifiv1alpha1.
 	return nil
 }
 
-// The fake console fails the test on any write to a firewall policy.
-func TestFirewallPolicyOnlyReportsInEnforceMode(t *testing.T) {
+func TestFirewallPolicyOnlyReportsInObserveMode(t *testing.T) {
 	fake := newFakeConsole(t)
-	fake.writable.Store(true)
 	createSecret(t, goodKey)
 	create(t, newFirewallPolicy("reports", "reports"))
 	waitForPolicy(t, "reports", unifiv1alpha1.ConditionAccepted, unifiv1alpha1.ReasonConsoleNotFound)
 
-	object := newPolicyConsole("reports", fake.URL)
-	object.Spec.Mode = unifiv1alpha1.ModeEnforce
-	create(t, object)
+	create(t, newPolicyConsole("reports", fake.URL))
 	got := waitForPolicy(t, "reports", unifiv1alpha1.ConditionProgrammed, unifiv1alpha1.ReasonObserveOnly)
 	if got.Spec.Action != unifiv1alpha1.PolicyActionAllow || got.Spec.Protocol != unifiv1alpha1.ProtocolTCP ||
 		got.Status.Site != "Default" || got.Status.PlannedAction != unifiv1alpha1.ActionCreate ||

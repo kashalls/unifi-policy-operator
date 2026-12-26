@@ -25,10 +25,14 @@ func eventually(t *testing.T, what string, check func() bool) {
 	t.Fatalf("timed out: %s", what)
 }
 
-func isGone(t *testing.T, name string) bool {
+func isGone(t *testing.T, object client.Object) bool {
 	t.Helper()
+	found, ok := object.DeepCopyObject().(client.Object)
+	if !ok {
+		t.Fatalf("%T is not an object", object)
+	}
 	// The context of a test is already canceled during its cleanup.
-	err := k8s.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: name}, &unifiv1alpha1.PortForward{})
+	err := k8s.Get(context.Background(), client.ObjectKeyFromObject(object), found)
 	if client.IgnoreNotFound(err) != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +105,7 @@ func TestEnforceFollowsTheService(t *testing.T) {
 	eventually(t, "the forward returns with its Service", func() bool { return fake.find(marker)["fwd"] == "10.50.0.32" })
 
 	deleteForward(t, forward)
-	eventually(t, "the PortForward is gone", func() bool { return isGone(t, "enforce") })
+	eventually(t, "the PortForward is gone", func() bool { return isGone(t, forward) })
 	if left := fake.find(marker); left != nil {
 		t.Errorf("forward = %v, want it removed before the PortForward", left)
 	}
@@ -140,7 +144,7 @@ func TestDeletionWaitsForTheConsole(t *testing.T) {
 
 	fake.down.Store(false)
 	create(t, newEnforcingConsole("waits", fake.URL))
-	eventually(t, "the PortForward is gone", func() bool { return isGone(t, "waits") })
+	eventually(t, "the PortForward is gone", func() bool { return isGone(t, forward) })
 	if left := fake.find(marker); left != nil {
 		t.Errorf("forward = %v, want it removed", left)
 	}
@@ -187,7 +191,7 @@ func TestObserveStopsWrites(t *testing.T) {
 	waitForReady(t, "paused", unifiv1alpha1.ReasonResolved)
 	fake.writable.Store(false)
 	deleteForward(t, forward)
-	eventually(t, "the PortForward is gone", func() bool { return isGone(t, "paused") })
+	eventually(t, "the PortForward is gone", func() bool { return isGone(t, forward) })
 	if fake.find(marker) == nil {
 		t.Error("the forward was removed in Observe mode")
 	}

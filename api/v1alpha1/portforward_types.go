@@ -27,7 +27,7 @@ const (
 	ReasonConflict = "Conflict"
 
 	// ReasonObserveOnly means a change is planned but not made, because the Console is
-	// in Observe mode or the operator cannot make changes of this kind yet.
+	// in Observe mode.
 	ReasonObserveOnly = "ObserveOnly"
 	// ReasonInSync means the console already matches the request.
 	ReasonInSync = "InSync"
