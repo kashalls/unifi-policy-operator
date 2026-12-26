@@ -127,6 +127,44 @@ func TestFirewallPolicyInSyncThenUnreachable(t *testing.T) {
 	}
 }
 
+func TestConsoleReportsStalePolicies(t *testing.T) {
+	const orphan, other = "k8s:lab/default/orphan", "k8s:lab2/default/orphan"
+	fake := newFakeConsole(t)
+	for id, name := range map[string]string{"p1": orphan, "p2": other, "p3": "by hand"} {
+		fake.policies = append(fake.policies, map[string]any{
+			"id": id, "name": name, "enabled": true, "metadata": map[string]any{"origin": "USER_DEFINED"},
+		})
+	}
+	createSecret(t, goodKey)
+	create(t, newPolicyConsole("stale-policies", fake.URL))
+
+	got := waitForReady(t, "stale-policies", unifiv1alpha1.ReasonResolved)
+	stale := got.Status.Sites[0].StalePolicies
+	if len(stale) != 1 || stale[0].Name != orphan || stale[0].ID != "p1" || !stale[0].Enabled {
+		t.Errorf("stalePolicies = %+v, want only this cluster's", stale)
+	}
+	condition := meta.FindStatusCondition(got.Status.Conditions, unifiv1alpha1.ConditionStalePolicies)
+	if condition.Status != metav1.ConditionTrue || !strings.Contains(condition.Message, orphan) {
+		t.Errorf("condition = %+v", condition)
+	}
+}
+
+// Consoles without zone-based firewalls must keep working for port forwards.
+func TestPoliciesAreNotReadWithoutZonePairs(t *testing.T) {
+	fake := newFakeConsole(t)
+	fake.noPolicies.Store(true)
+	createSecret(t, goodKey)
+	object := newConsole("no-zone-pairs", fake.URL)
+	object.Spec.Sites[0].Allow.ZonePairs = nil
+	create(t, object)
+
+	got := waitForReady(t, "no-zone-pairs", unifiv1alpha1.ReasonResolved)
+	condition := meta.FindStatusCondition(got.Status.Conditions, unifiv1alpha1.ConditionStalePolicies)
+	if condition.Status != metav1.ConditionUnknown || condition.Reason != unifiv1alpha1.ReasonNotChecked {
+		t.Errorf("condition = %+v, want it to say that nothing was checked", condition)
+	}
+}
+
 func TestFirewallPolicyValidation(t *testing.T) {
 	source := func(address unifiv1alpha1.IPv4Range) func(*unifiv1alpha1.FirewallPolicySpec) {
 		return func(s *unifiv1alpha1.FirewallPolicySpec) { s.Source.Addresses = []unifiv1alpha1.IPv4Range{address} }

@@ -74,7 +74,7 @@ func newPolicyFixture() *policyFixture {
 	}
 }
 
-func (f *policyFixture) decide(t *testing.T) outcome {
+func (f *policyFixture) decide(t *testing.T) policyDecision {
 	t.Helper()
 	got, err := decidePolicy(f.console, &observation{
 		sites:    []unifiv1alpha1.SiteStatus{{Name: "Default", Zones: f.zones}},
@@ -224,5 +224,39 @@ func TestDecidePolicyMatchesOtherShapes(t *testing.T) {
 	f.policy.Spec.Source.Addresses = nil
 	if got := f.decide(t); got.action != unifiv1alpha1.ActionUpdate {
 		t.Errorf("without the source addresses: action = %s, want Update", got.action)
+	}
+}
+
+func TestFindStalePolicies(t *testing.T) {
+	const marker = "k8s:lab/observability/scrape"
+	tests := map[string]struct {
+		replacements []string
+		names        map[string]bool
+		kept         string
+		want         bool
+	}{
+		"no FirewallPolicy":         {want: true},
+		"FirewallPolicy exists":     {names: map[string]bool{"observability/scrape": true}},
+		"FirewallPolicy uses it":    {names: map[string]bool{"observability/scrape": true}, kept: "p1"},
+		"FirewallPolicy uses other": {names: map[string]bool{"observability/scrape": true}, kept: "p2", want: true},
+		"no marker":                 {replacements: []string{marker, "scrape"}},
+		"marker of another cluster": {replacements: []string{"k8s:lab/", "k8s:lab2/"}},
+		"derived policy":            {replacements: []string{"USER_DEFINED", "DERIVED"}},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			var decisions []policyDecision
+			if tt.kept != "" {
+				decisions = []policyDecision{{
+					outcome: outcome{site: "Default"}, name: marker, have: &unifi.FirewallPolicy{ID: tt.kept},
+				}}
+			}
+			got := findStalePolicies("lab", &observation{policies: map[string][]unifi.FirewallPolicy{
+				"Default": {consolePolicy(t, tt.replacements...)},
+			}}, &policySet{names: tt.names}, decisions)
+			if (len(got["Default"]) == 1) != tt.want {
+				t.Errorf("stale = %+v, want %v", got, tt.want)
+			}
+		})
 	}
 }
