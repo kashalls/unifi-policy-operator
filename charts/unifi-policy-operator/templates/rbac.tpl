@@ -24,6 +24,7 @@ rules:
   - unifi.ok8.sh
   resources:
   - consoles
+  - firewallpolicies
   verbs:
   - get
   - list
@@ -41,6 +42,7 @@ rules:
   - unifi.ok8.sh
   resources:
   - consoles/status
+  - firewallpolicies/status
   - portforwards/status
   verbs:
   - get

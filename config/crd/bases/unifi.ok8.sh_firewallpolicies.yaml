@@ -1,0 +1,262 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: firewallpolicies.unifi.ok8.sh
+spec:
+  group: unifi.ok8.sh
+  names:
+    kind: FirewallPolicy
+    listKind: FirewallPolicyList
+    plural: firewallpolicies
+    singular: firewallpolicy
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.protocol
+      name: Protocol
+      type: string
+    - jsonPath: .spec.source.zone
+      name: From
+      type: string
+    - jsonPath: .spec.destination.zone
+      name: To
+      type: string
+    - jsonPath: .status.conditions[?(@.type=="Accepted")].reason
+      name: Accepted
+      type: string
+    - jsonPath: .status.plannedAction
+      name: Plan
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          FirewallPolicy asks for a firewall policy on a UniFi console. The operator only
+          reports what it would change, whatever the mode of the Console.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: FirewallPolicySpec defines a firewall policy between two
+              zones.
+            properties:
+              action:
+                default: Allow
+                description: |-
+                  Action for matching traffic. Only Allow is supported, so that removing a
+                  policy never opens access.
+                enum:
+                - Allow
+                type: string
+              consoleRef:
+                description: ConsoleRef names the Console, and the site on it, that
+                  gets the policy.
+                properties:
+                  name:
+                    description: Name of the Console.
+                    minLength: 1
+                    type: string
+                  site:
+                    description: Site is the name of the site. It may be left out
+                      if the Console lists only one.
+                    minLength: 1
+                    type: string
+                required:
+                - name
+                type: object
+                x-kubernetes-validations:
+                - message: consoleRef is immutable
+                  rule: self == oldSelf
+              destination:
+                description: Destination is where the traffic goes.
+                properties:
+                  addresses:
+                    description: Addresses that may be reached.
+                    items:
+                      description: IPv4Range is an IPv4 address, such as "10.60.0.5",
+                        or a CIDR, such as "10.60.0.0/24".
+                      maxLength: 18
+                      type: string
+                      x-kubernetes-validations:
+                      - message: must be an IPv4 address or CIDR
+                        rule: 'isCIDR(self) ? cidr(self).ip().family() == 4 : (isIP(self)
+                          && ip(self).family() == 4)'
+                    maxItems: 64
+                    minItems: 1
+                    type: array
+                    x-kubernetes-list-type: set
+                  ports:
+                    description: Ports that may be reached.
+                    items:
+                      description: PortRange is a port, such as "443", or an inclusive
+                        range, such as "30000-30100".
+                      maxLength: 11
+                      pattern: ^[1-9][0-9]{0,4}(-[1-9][0-9]{0,4})?$
+                      type: string
+                      x-kubernetes-validations:
+                      - message: must be a port up to 65535 or an ascending range
+                        rule: self.split('-').all(p, int(p) <= 65535) && int(self.split('-')[0])
+                          <= int(self.split('-')[size(self.split('-')) - 1])
+                    maxItems: 64
+                    minItems: 1
+                    type: array
+                    x-kubernetes-list-type: set
+                  zone:
+                    description: Zone is the name of the destination zone.
+                    minLength: 1
+                    type: string
+                required:
+                - addresses
+                - ports
+                - zone
+                type: object
+              protocol:
+                default: TCP
+                description: Protocol to match.
+                enum:
+                - TCP
+                - UDP
+                - TCP_UDP
+                type: string
+              source:
+                description: Source is where the traffic comes from.
+                properties:
+                  addresses:
+                    description: |-
+                      Addresses limits the policy to these sources. The whole zone matches if it
+                      is left out.
+                    items:
+                      description: IPv4Range is an IPv4 address, such as "10.60.0.5",
+                        or a CIDR, such as "10.60.0.0/24".
+                      maxLength: 18
+                      type: string
+                      x-kubernetes-validations:
+                      - message: must be an IPv4 address or CIDR
+                        rule: 'isCIDR(self) ? cidr(self).ip().family() == 4 : (isIP(self)
+                          && ip(self).family() == 4)'
+                    maxItems: 64
+                    minItems: 1
+                    type: array
+                    x-kubernetes-list-type: set
+                  zone:
+                    description: Zone is the name of the source zone.
+                    minLength: 1
+                    type: string
+                required:
+                - zone
+                type: object
+            required:
+            - consoleRef
+            - destination
+            - source
+            type: object
+          status:
+            description: FirewallPolicyStatus is the observed state of a FirewallPolicy.
+            properties:
+              conditions:
+                description: Conditions describe the state of the policy.
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      default: ""
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              observedGeneration:
+                description: ObservedGeneration is the generation that this status
+                  describes.
+                format: int64
+                type: integer
+              plannedAction:
+                description: PlannedAction is the change that is still to be made
+                  on the console.
+                enum:
+                - None
+                - Create
+                - Update
+                - Delete
+                type: string
+              site:
+                description: Site is the name of the site that the policy belongs
+                  to.
+                type: string
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

@@ -3,8 +3,8 @@
 Manage UniFi port forwards and firewall policies from Kubernetes.
 
 > **Status: early development.** `Console` and `PortForward` work. The operator only reports what it
-> would change until you set `mode: Enforce` on the `Console`. Parts of this document marked _planned_
-> describe the design, not the code.
+> would change until you set `mode: Enforce` on the `Console`. For `FirewallPolicy` it only reports, in
+> either mode. Parts of this document marked _planned_ describe the design, not the code.
 
 The network stays yours, and the cluster gets control of a slice you define.
 
@@ -27,11 +27,11 @@ The operator ties each port forward to its Service. When the Service goes away, 
 
 All kinds are in the `unifi.ok8.sh` API group.
 
-| Kind             | Scope      | UniFi API           | Status  |
-| ---------------- | ---------- | ------------------- | ------- |
-| `Console`        | Cluster    | Both                | Works   |
-| `PortForward`    | Namespaced | Older, undocumented | Works   |
-| `FirewallPolicy` | Namespaced | Official            | Planned |
+| Kind             | Scope      | UniFi API           | Status       |
+| ---------------- | ---------- | ------------------- | ------------ |
+| `Console`        | Cluster    | Both                | Works        |
+| `PortForward`    | Namespaced | Older, undocumented | Works        |
+| `FirewallPolicy` | Namespaced | Official            | Only reports |
 
 Not in scope: networks, Wi-Fi, devices, DNS (use ExternalDNS), the legacy non-zone firewall, and the UniFi cloud connector.
 
@@ -66,10 +66,12 @@ spec:
         zonePairs:
           - from: Dmz
             to: IoT
+            destinations: [10.60.0.0/24]
+            ports: ["80", "9000-9100"]
 ```
 
 - `insecureSkipTLSVerify`: consoles ship with a self-signed certificate, so most need this. Anyone who can intercept the connection can then read the API key. Leave it out if your console has a trusted certificate.
-- `mode`: `Observe` (default) reports planned changes in status and never writes to the console. `Enforce` makes them. Before you switch, check that every planned change is one you want, and that `StaleForwards` lists no leftovers you want to keep.
+- `mode`: applies to port forwards. `Observe` (default) reports planned changes in status and never writes to the console. `Enforce` makes them. Before you switch, check that every planned change is one you want, and that `StaleForwards` lists no leftovers you want to keep.
 - `clusterID`: must be unique among clusters sharing a console, because it is part of the ownership marker. In `Enforce` mode, two clusters with the same ID remove each other's forwards. If you change it, the operator no longer recognizes the forwards it made under the old one.
 - `credentialsSecretRef`: a Secret in the operator's namespace holding a local UniFi API key, under `apiKey` unless `key` says otherwise. The operator gets only the Secret named here and never lists or watches others. It cannot read Secrets in other namespaces, so a `Console` cannot be used to send one to a URL of its choosing. A changed key is picked up within five minutes. Username and password login is not supported.
 - `sites`: a console can have several. Sites that are not listed are off limits. Names must match UniFi exactly, and a name used twice is an error.
@@ -77,11 +79,8 @@ spec:
 - `portForwards.targets`: list only the LoadBalancer pool. A whole VLAN would let a forward expose a node's SSH or the Kubernetes API.
 - `portForwards.ports`: the WAN ports that may be forwarded. None may if it is left out.
 - `portForwards.reservedPorts`: WAN ports that may never be forwarded, even if `ports` includes them, such as a VPN server on the gateway.
-- `zonePairs`: each direction is a separate opt-in. Avoid allowing the `Gateway` zone as a destination, since that can expose the console.
-
-These fields are planned, and will arrive with the kinds that use them:
-
-- `destinations` and `ports` on a zone pair.
+- `zonePairs`: the firewall policies that may exist. Each direction is a separate opt-in. Avoid allowing the `Gateway` zone as a destination, since that can expose the console.
+- `zonePairs.destinations` and `zonePairs.ports`: what policies may open in the destination zone. None may be opened if either is left out. A policy must fit within a single entry, and every address and port range in it within a single item. The same two zones can be listed more than once.
 
 The status reports what was found:
 
@@ -127,7 +126,7 @@ games       minecraft   TCP        25565   10.50.0.10:25565   Accepted   Create 
 | `Accepted`   | The request is allowed, its target exists, and the WAN port is free | See the reason: `ConsoleNotFound`, `SiteNotFound`, `NotAllowed`, `TargetNotFound` or `Conflict` |                               |
 | `Programmed` | The console matches the request                                     | `ObserveOnly` with the planned change, `ProgrammingFailed` with the error, or `NotAccepted`     | The console could not be read |
 
-### FirewallPolicy (planned)
+### FirewallPolicy
 
 ```yaml
 apiVersion: unifi.ok8.sh/v1alpha1
@@ -142,14 +141,32 @@ spec:
   action: Allow
   protocol: TCP
   source:
-    zone: Homelab
+    zone: Dmz
+    addresses: [10.50.10.40]
   destination:
     zone: IoT
     addresses: [10.60.0.0/24]
     ports: ["80"]
 ```
 
-`Allow` is the only action in v1. Removing an allow rule closes access, but removing a block rule opens it, which would break the fail-closed principle.
+The operator only reports the policies it would create, update or delete, even in `Enforce` mode.
+
+`source.addresses` can be left out to match the whole zone. Destination addresses and ports are required. Addresses are IPv4, and `protocol` is `TCP`, `UDP` or `TCP_UDP`. UniFi sees the address that the traffic leaves the cluster with, which is usually the node's.
+
+`Allow` is the only action. Removing an allow rule closes access, but removing a block rule opens it, which would break the fail-closed principle.
+
+```console
+$ kubectl get firewallpolicy -A
+NAMESPACE       NAME         PROTOCOL   FROM   TO    ACCEPTED   PLAN     AGE
+observability   scrape-iot   TCP        Dmz    IoT   Accepted   Create   5s
+```
+
+| Condition    | True                                       | False                                                                             | Unknown                       |
+| ------------ | ------------------------------------------ | --------------------------------------------------------------------------------- | ----------------------------- |
+| `Accepted`   | The request is allowed and its zones exist | See the reason: `ConsoleNotFound`, `SiteNotFound`, `NotAllowed` or `ZoneNotFound` |                               |
+| `Programmed` | The console matches the request            | `ObserveOnly` with the planned change, or `NotAccepted`                           | The console could not be read |
+
+A policy matches if everything that affects traffic is the same, including its schedule. Its description and logging settings are ignored. An existing policy without the ownership marker is not reported, even if it blocks or already allows the same traffic.
 
 For both kinds, `site` is optional when the console lists only one, and `consoleRef` is immutable.
 
@@ -192,7 +209,7 @@ To hand an existing forward over to the operator, rename it to its marker. To ta
 
 After a cluster rebuild, `Enforce` mode removes forwards until their `PortForward` and Service are back. To avoid that, start with `Observe`.
 
-UniFi generates an `Allow Port Forward <name>` firewall policy for each forward. The operator ignores these and any other system or derived policy.
+UniFi generates an `Allow Port Forward <name>` firewall policy for each forward, and one for the return traffic of an allow policy. The operator ignores these and any other system or derived policy.
 
 ### Conflicts
 
@@ -234,6 +251,7 @@ Both sit behind a small internal client interface so that an API change stays co
 - [ ] How should a `PortForward` choose a WAN other than the primary? The API takes a `pfwd_interface` value.
 - [ ] How does UniFi assign a zone to a BGP address outside every UniFi network?
 - [ ] Where does UniFi place a newly created policy in the order?
+- [ ] Does UniFi return a firewall policy the way it was sent? The spec lists protocol names in both upper and lower case.
 - [ ] What is the minimum supported UniFi Network version?
 
 ## Roadmap
@@ -241,7 +259,8 @@ Both sit behind a small internal client interface so that an API change stays co
 - [x] **`Console`, read-only:** connect, resolve sites and zones, and report stale forwards.
 - [x] **`PortForward` in `Observe` mode:** resolve targets, check the allowlist, and report planned changes.
 - [x] **`PortForward` in `Enforce` mode:** writes, finalizers, drift correction and orphan cleanup.
-- [ ] **`FirewallPolicy`:** the same engine, plus ordering.
+- [x] **`FirewallPolicy` in `Observe` mode:** check the allowlist, resolve zones, and report planned changes.
+- [ ] **`FirewallPolicy` in `Enforce` mode:** the same engine as port forwards, plus ordering.
 
 Later, if needed: cross-namespace targets through `ReferenceGrant`, and `ACLRule`, which the official API already supports.
 

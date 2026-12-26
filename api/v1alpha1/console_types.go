@@ -77,7 +77,7 @@ type ConsoleSpec struct {
 	// +listType=map
 	// +listMapKey=name
 	// +kubebuilder:validation:MinItems=1
-	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:MaxItems=16
 	Sites []Site `json:"sites"`
 }
 
@@ -116,9 +116,10 @@ type Allow struct {
 	// +optional
 	PortForwards PortForwardAllow `json:"portForwards,omitempty,omitzero"`
 
-	// ZonePairs lists the firewall zone pairs that may have policies.
+	// ZonePairs lists the firewall zone pairs that may have policies. A policy has
+	// to fit within a single entry.
 	// +listType=atomic
-	// +kubebuilder:validation:MaxItems=256
+	// +kubebuilder:validation:MaxItems=64
 	// +optional
 	ZonePairs []ZonePair `json:"zonePairs,omitempty"`
 }
@@ -164,6 +165,21 @@ type ZonePair struct {
 	// To is the name of the destination zone.
 	// +kubebuilder:validation:MinLength=1
 	To string `json:"to"`
+
+	// Destinations lists the CIDRs in the destination zone that policies may open.
+	// None may be opened if it is left out.
+	// +listType=set
+	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:Format=cidr
+	// +optional
+	Destinations []string `json:"destinations,omitempty"`
+
+	// Ports lists the destination ports that policies may open. None may be opened
+	// if it is left out.
+	// +listType=set
+	// +kubebuilder:validation:MaxItems=16
+	// +optional
+	Ports []PortRange `json:"ports,omitempty"`
 }
 
 // ConsoleStatus is the observed state of a Console.

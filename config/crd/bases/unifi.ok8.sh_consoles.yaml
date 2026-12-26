@@ -210,16 +210,46 @@ spec:
                               x-kubernetes-list-type: set
                           type: object
                         zonePairs:
-                          description: ZonePairs lists the firewall zone pairs that
-                            may have policies.
+                          description: |-
+                            ZonePairs lists the firewall zone pairs that may have policies. A policy has
+                            to fit within a single entry.
                           items:
                             description: ZonePair is a direction of traffic between
                               two firewall zones.
                             properties:
+                              destinations:
+                                description: |-
+                                  Destinations lists the CIDRs in the destination zone that policies may open.
+                                  None may be opened if it is left out.
+                                items:
+                                  format: cidr
+                                  type: string
+                                maxItems: 64
+                                type: array
+                                x-kubernetes-list-type: set
                               from:
                                 description: From is the name of the source zone.
                                 minLength: 1
                                 type: string
+                              ports:
+                                description: |-
+                                  Ports lists the destination ports that policies may open. None may be opened
+                                  if it is left out.
+                                items:
+                                  description: PortRange is a port, such as "443",
+                                    or an inclusive range, such as "30000-30100".
+                                  maxLength: 11
+                                  pattern: ^[1-9][0-9]{0,4}(-[1-9][0-9]{0,4})?$
+                                  type: string
+                                  x-kubernetes-validations:
+                                  - message: must be a port up to 65535 or an ascending
+                                      range
+                                    rule: self.split('-').all(p, int(p) <= 65535)
+                                      && int(self.split('-')[0]) <= int(self.split('-')[size(self.split('-'))
+                                      - 1])
+                                maxItems: 16
+                                type: array
+                                x-kubernetes-list-type: set
                               to:
                                 description: To is the name of the destination zone.
                                 minLength: 1
@@ -228,7 +258,7 @@ spec:
                             - from
                             - to
                             type: object
-                          maxItems: 256
+                          maxItems: 64
                           type: array
                           x-kubernetes-list-type: atomic
                       type: object
@@ -239,7 +269,7 @@ spec:
                   required:
                   - name
                   type: object
-                maxItems: 64
+                maxItems: 16
                 minItems: 1
                 type: array
                 x-kubernetes-list-map-keys:
@@ -272,6 +302,7 @@ spec:
                       format: date-time
                       type: string
                     message:
+                      default: ""
                       description: |-
                         message is a human readable message indicating details about the transition.
                         This may be an empty string.
@@ -310,7 +341,6 @@ spec:
                       type: string
                   required:
                   - lastTransitionTime
-                  - message
                   - reason
                   - status
                   - type

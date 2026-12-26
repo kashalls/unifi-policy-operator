@@ -13,7 +13,7 @@ tests:
           content:
             resources: [secrets]
 
-  - it: should only read Consoles, and patch PortForwards for their finalizer
+  - it: should only read Consoles and FirewallPolicies, and patch PortForwards for their finalizer
     documentSelector:
       path: kind
       value: ClusterRole
@@ -22,7 +22,7 @@ tests:
           path: rules
           content:
             apiGroups: [unifi.ok8.sh]
-            resources: [consoles]
+            resources: [consoles, firewallpolicies]
             verbs: [get, list, watch]
       - contains:
           path: rules

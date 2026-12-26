@@ -5,8 +5,8 @@ import (
 )
 
 const (
-	// ConditionAccepted is True when the console's allowlist permits the
-	// request, its target exists, and nothing else holds the WAN port.
+	// ConditionAccepted is True when the console's allowlist permits the request
+	// and everything it refers to exists. A PortForward also needs a free WAN port.
 	ConditionAccepted = "Accepted"
 	// ConditionProgrammed is True when the console matches the request.
 	ConditionProgrammed = "Programmed"
@@ -26,7 +26,8 @@ const (
 	// ReasonConflict means something else holds the WAN port.
 	ReasonConflict = "Conflict"
 
-	// ReasonObserveOnly means a change is planned but the Console is in Observe mode.
+	// ReasonObserveOnly means a change is planned but not made, because the Console is
+	// in Observe mode or the operator cannot make changes of this kind yet.
 	ReasonObserveOnly = "ObserveOnly"
 	// ReasonInSync means the console already matches the request.
 	ReasonInSync = "InSync"
@@ -36,16 +37,16 @@ const (
 	ReasonNotAccepted = "NotAccepted"
 )
 
-// Protocol is the transport protocol of a port forward.
+// Protocol is a transport protocol.
 // +kubebuilder:validation:Enum=TCP;UDP;TCP_UDP
 type Protocol string
 
 const (
-	// ProtocolTCP forwards TCP.
+	// ProtocolTCP is TCP.
 	ProtocolTCP Protocol = "TCP"
-	// ProtocolUDP forwards UDP.
+	// ProtocolUDP is UDP.
 	ProtocolUDP Protocol = "UDP"
-	// ProtocolTCPUDP forwards both TCP and UDP.
+	// ProtocolTCPUDP is both TCP and UDP.
 	ProtocolTCPUDP Protocol = "TCP_UDP"
 )
 
@@ -56,11 +57,11 @@ type PlannedAction string
 const (
 	// ActionNone means there is nothing to change.
 	ActionNone PlannedAction = "None"
-	// ActionCreate means the forward would be created.
+	// ActionCreate means the object would be created.
 	ActionCreate PlannedAction = "Create"
-	// ActionUpdate means the existing forward would be changed.
+	// ActionUpdate means the existing object would be changed.
 	ActionUpdate PlannedAction = "Update"
-	// ActionDelete means the existing forward would be removed.
+	// ActionDelete means the existing object would be removed.
 	ActionDelete PlannedAction = "Delete"
 )
 
