@@ -68,7 +68,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	var console unifiv1alpha1.Console
 	if err := r.Get(ctx, req.NamespacedName, &console); apierrors.IsNotFound(err) {
 		return ctrl.Result{}, errors.Join(
-			r.rejectForwards(ctx, req.Name, forwards), r.rejectPolicies(ctx, req.Name, policies))
+			r.rejectForwards(ctx, req.Name, forwards), r.rejectPolicies(ctx, req.Name, policies.active))
 	} else if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -94,7 +94,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 	if reason != "" {
 		return ctrl.Result{RequeueAfter: retryInterval}, errors.Join(
-			r.suspendForwards(ctx, forwards, reason), r.suspendPolicies(ctx, policies, reason))
+			r.suspendForwards(ctx, forwards, reason), r.suspendPolicies(ctx, policies.active, reason))
 	}
 	if !done {
 		return ctrl.Result{RequeueAfter: retryInterval}, nil
@@ -106,7 +106,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 // of the console, but leaves saving it to the caller. The result is false if a
 // change has to be tried again.
 func (r *Reconciler) sync(
-	ctx context.Context, console *unifiv1alpha1.Console, forwards *forwardSet, policies []unifiv1alpha1.FirewallPolicy,
+	ctx context.Context, console *unifiv1alpha1.Console, forwards *forwardSet, policies *policySet,
 ) (bool, error) {
 	apiKey, err := r.apiKey(ctx, console.Spec.CredentialsSecretRef)
 	if err != nil {
@@ -119,7 +119,7 @@ func (r *Reconciler) sync(
 	api := unifi.New(console.Spec.URL, apiKey, console.Spec.InsecureSkipTLSVerify)
 	defer api.Close()
 
-	seen, err := observe(ctx, api, console, len(forwards.active)+len(forwards.deleting) > 0, len(policies) > 0)
+	seen, err := observe(ctx, api, console, len(forwards.active)+len(forwards.deleting) > 0, len(policies.active) > 0)
 	if err != nil {
 		return false, err
 	}
@@ -143,8 +143,14 @@ func (r *Reconciler) sync(
 			return false, err
 		}
 	}
-	if err := r.reportPolicies(ctx, console, seen, policies); err != nil {
+	policyDecisions, err := r.planPolicies(ctx, console, seen, policies.active)
+	if err != nil {
 		return false, err
+	}
+	for i, d := range policyDecisions {
+		if err := r.setPolicyOutcome(ctx, &policies.active[i], d.outcome); err != nil {
+			return false, err
+		}
 	}
 	released, err := r.release(ctx, console, seen, forwards.deleting)
 	if err != nil {
@@ -152,6 +158,7 @@ func (r *Reconciler) sync(
 	}
 
 	leftovers := findLeftovers(console.Spec.ClusterID, seen, forwards, decisions)
+	stalePolicies := findStalePolicies(console.Spec.ClusterID, seen, policies, policyDecisions)
 	for i := range seen.sites {
 		site := &seen.sites[i]
 		site.StaleForwards, err = staleForwards(seen.forwards[site.Name], leftovers[site.Name],
@@ -159,6 +166,7 @@ func (r *Reconciler) sync(
 		if err != nil {
 			return false, err
 		}
+		site.StalePolicies = policyStatuses(stalePolicies[site.Name])
 	}
 	setObserved(console, seen)
 	return done && released, nil
@@ -171,7 +179,8 @@ type observation struct {
 	unresolved []string
 	// forwards holds every port forward on each site, by site name.
 	forwards map[string][]unifi.PortForward
-	// policies holds every firewall policy on each site, by site name.
+	// policies holds every firewall policy on each site, by site name. Sites where
+	// they were not read are missing.
 	policies map[string][]unifi.FirewallPolicy
 	// targets holds the allowed targets of each site, by site name.
 	targets map[string][]string
@@ -201,7 +210,8 @@ func (o *observation) zoneID(site, zone string) string {
 
 // observe reads the console. It reads port forwards only if something needs them,
 // because they come from an undocumented API. Requests need them even without
-// allowed targets, so that a forward which is no longer allowed is noticed.
+// allowed targets, so that a forward which is no longer allowed is noticed. The same
+// goes for firewall policies, which consoles without zone-based firewalls do not have.
 func observe(
 	ctx context.Context, api *unifi.Client, console *unifiv1alpha1.Console, hasForwards, hasPolicies bool,
 ) (*observation, error) {
@@ -253,7 +263,7 @@ func observe(
 			}
 			seen.forwards[site.Name] = forwards
 		}
-		if hasPolicies {
+		if hasPolicies || len(spec.Allow.ZonePairs) > 0 {
 			policies, err := api.FirewallPolicies(ctx, site)
 			if err != nil {
 				return nil, &consoleError{err}
@@ -306,6 +316,8 @@ func setFailed(console *unifiv1alpha1.Console, reason string, err error) {
 	setCondition(console, unifiv1alpha1.ConditionReady, metav1.ConditionFalse, reason, err.Error())
 	setCondition(console, unifiv1alpha1.ConditionStaleForwards, metav1.ConditionUnknown,
 		unifiv1alpha1.ReasonNotChecked, "Port forwards could not be read")
+	setCondition(console, unifiv1alpha1.ConditionStalePolicies, metav1.ConditionUnknown,
+		unifiv1alpha1.ReasonNotChecked, "Firewall policies could not be read")
 }
 
 func setObserved(console *unifiv1alpha1.Console, seen *observation) {
@@ -332,6 +344,24 @@ func setObserved(console *unifiv1alpha1.Console, seen *observation) {
 	} else {
 		setCondition(console, unifiv1alpha1.ConditionStaleForwards, metav1.ConditionFalse,
 			unifiv1alpha1.ReasonNoStaleForwards, "No stale port forwards were found")
+	}
+
+	stale = nil
+	for _, site := range seen.sites {
+		for _, policy := range site.StalePolicies {
+			stale = append(stale, site.Name+"/"+policy.Name)
+		}
+	}
+	switch {
+	case len(stale) > 0:
+		setCondition(console, unifiv1alpha1.ConditionStalePolicies, metav1.ConditionTrue,
+			unifiv1alpha1.ReasonStalePoliciesFound, "No FirewallPolicy accounts for: "+strings.Join(stale, ", "))
+	case len(seen.policies) > 0:
+		setCondition(console, unifiv1alpha1.ConditionStalePolicies, metav1.ConditionFalse,
+			unifiv1alpha1.ReasonNoStalePolicies, "No stale firewall policies were found")
+	default:
+		setCondition(console, unifiv1alpha1.ConditionStalePolicies, metav1.ConditionUnknown,
+			unifiv1alpha1.ReasonNotChecked, "Firewall policies are only read if a site lists zone pairs")
 	}
 }
 
