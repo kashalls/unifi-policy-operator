@@ -84,10 +84,11 @@ spec:
 
 The status reports what was found:
 
-| Condition       | True                          | False                                                                                                 | Unknown                       |
-| --------------- | ----------------------------- | ----------------------------------------------------------------------------------------------------- | ----------------------------- |
-| `Ready`         | Every site and zone was found | See the reason: `ReferenceNotFound`, `CredentialsUnavailable`, `Unauthorized` or `ConsoleUnreachable` |                               |
-| `StaleForwards` | At least one was found        | None were found                                                                                       | The console could not be read |
+| Condition       | True                          | False                                                                                                 | Unknown                                                   |
+| --------------- | ----------------------------- | ----------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
+| `Ready`         | Every site and zone was found | See the reason: `ReferenceNotFound`, `CredentialsUnavailable`, `Unauthorized` or `ConsoleUnreachable` |                                                           |
+| `StaleForwards` | At least one was found        | None were found                                                                                       | The console could not be read                             |
+| `StalePolicies` | At least one was found        | None were found                                                                                       | The console could not be read, or no site has `zonePairs` |
 
 ### PortForward
 
@@ -228,6 +229,10 @@ The UniFi API reorders a zone pair by replacing the full list, and its spec show
 `Console` status lists port forwards that the operator did not create, that point into `portForwards.targets`, and whose IP no `LoadBalancer` Service holds. It checks every five minutes and never changes them. The list also has forwards with this cluster's marker but no `PortForward`, which `Enforce` mode removes.
 
 It compares IPs only, not ports. If another Service has already taken over the IP, the forward no longer counts as stale.
+
+### Stale policies
+
+`Console` status also lists firewall policies with this cluster's marker but no `FirewallPolicy`. Policies without the marker are never listed. The operator reads policies only if a site has `zonePairs` or a `FirewallPolicy` uses the `Console`, so that consoles without zone-based firewalls keep working.
 
 ## Security
 

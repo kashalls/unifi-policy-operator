@@ -165,6 +165,8 @@ type fakeConsole struct {
 	*httptest.Server
 	down     atomic.Bool
 	writable atomic.Bool
+	// noPolicies makes requests for firewall policies fail.
+	noPolicies atomic.Bool
 
 	mu       sync.Mutex
 	nextID   int
@@ -288,7 +290,7 @@ func newFakeConsole(t *testing.T) *fakeConsole {
 		case r.Method != http.MethodGet:
 			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusMethodNotAllowed)
-		case r.URL.Path == policiesPath:
+		case r.URL.Path == policiesPath && !fake.noPolicies.Load():
 			fake.mu.Lock()
 			defer fake.mu.Unlock()
 			body := map[string]any{"data": fake.policies, "totalCount": len(fake.policies)}

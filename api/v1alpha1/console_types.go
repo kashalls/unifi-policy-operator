@@ -11,6 +11,9 @@ const (
 	// ConditionStaleForwards is True when at least one port forward has nothing
 	// in the cluster behind it.
 	ConditionStaleForwards = "StaleForwards"
+	// ConditionStalePolicies is True when at least one firewall policy with this
+	// cluster's marker has no FirewallPolicy.
+	ConditionStalePolicies = "StalePolicies"
 )
 
 const (
@@ -29,7 +32,11 @@ const (
 	ReasonStaleForwardsFound = "StaleForwardsFound"
 	// ReasonNoStaleForwards means no stale forwards were found.
 	ReasonNoStaleForwards = "NoStaleForwards"
-	// ReasonNotChecked means the forwards could not be read.
+	// ReasonStalePoliciesFound means stale policies are listed in status.
+	ReasonStalePoliciesFound = "StalePoliciesFound"
+	// ReasonNoStalePolicies means no stale policies were found.
+	ReasonNoStalePolicies = "NoStalePolicies"
+	// ReasonNotChecked means the forwards or policies were not read.
 	ReasonNotChecked = "NotChecked"
 )
 
@@ -227,6 +234,13 @@ type SiteStatus struct {
 	// +listMapKey=id
 	// +optional
 	StaleForwards []ForwardStatus `json:"staleForwards,omitempty"`
+
+	// StalePolicies lists firewall policies with this cluster's marker that no
+	// FirewallPolicy accounts for.
+	// +listType=map
+	// +listMapKey=id
+	// +optional
+	StalePolicies []PolicyStatus `json:"stalePolicies,omitempty"`
 }
 
 // ZoneStatus is a resolved firewall zone.
@@ -257,6 +271,18 @@ type ForwardStatus struct {
 
 	// Target is the address and port that the forward points at.
 	Target string `json:"target"`
+}
+
+// PolicyStatus describes a firewall policy found on the console.
+type PolicyStatus struct {
+	// ID of the policy in the UniFi API.
+	ID string `json:"id"`
+
+	// Name of the policy.
+	Name string `json:"name"`
+
+	// Enabled reports whether the policy is active.
+	Enabled bool `json:"enabled"`
 }
 
 // Console is a UniFi console that the cluster may partly manage.
