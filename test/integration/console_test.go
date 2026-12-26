@@ -47,7 +47,11 @@ const (
 	goodKey           = "good-key"
 )
 
-var k8s client.Client
+var (
+	k8s client.Client
+	// operatorCache is what the operator sees, which can lag behind k8s.
+	operatorCache client.Reader
+)
 
 func TestMain(m *testing.M) {
 	os.Exit(run(m))
@@ -94,6 +98,7 @@ func run(m *testing.M) int {
 	if err != nil {
 		panic(err)
 	}
+	operatorCache = mgr.GetClient()
 	reconciler := &console.Reconciler{
 		Client:       mgr.GetClient(),
 		SecretReader: mgr.GetAPIReader(),
@@ -149,12 +154,13 @@ func grantOperatorRole(ctx context.Context) error {
 
 const (
 	forwardsPath = "/proxy/network/api/s/default/rest/portforward"
+	policiesPath = "/proxy/network/integration/v1/sites/site-1/firewall/policies"
 	// refusedPort is a WAN port that the fake console does not accept.
 	refusedPort = "25999"
 )
 
 // fakeConsole serves one site with two zones and three forwards. It fails the
-// test on a write unless writable is set.
+// test on a write, except to a forward if writable is set.
 type fakeConsole struct {
 	*httptest.Server
 	down     atomic.Bool
@@ -163,6 +169,7 @@ type fakeConsole struct {
 	mu       sync.Mutex
 	nextID   int
 	forwards []map[string]any
+	policies []map[string]any
 }
 
 // find returns a copy of the forward with the name, or nil.
@@ -278,6 +285,16 @@ func newFakeConsole(t *testing.T) *fakeConsole {
 			w.WriteHeader(http.StatusUnauthorized)
 		case strings.HasPrefix(r.URL.Path, forwardsPath):
 			fake.serveForwards(t, w, r)
+		case r.Method != http.MethodGet:
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		case r.URL.Path == policiesPath:
+			fake.mu.Lock()
+			defer fake.mu.Unlock()
+			body := map[string]any{"data": fake.policies, "totalCount": len(fake.policies)}
+			if err := json.NewEncoder(w).Encode(body); err != nil {
+				t.Error(err)
+			}
 		case !ok:
 			w.WriteHeader(http.StatusNotFound)
 		default:
@@ -350,6 +367,11 @@ func createLoadBalancer(t *testing.T, name, ip string) *corev1.Service {
 	if err := k8s.Status().Update(t.Context(), service); err != nil {
 		t.Fatal(err)
 	}
+	eventually(t, "the operator seeing Service "+name, func() bool {
+		var seen corev1.Service
+		err := operatorCache.Get(t.Context(), client.ObjectKeyFromObject(service), &seen)
+		return err == nil && len(seen.Status.LoadBalancer.Ingress) > 0
+	})
 	return service
 }
 
@@ -477,6 +499,12 @@ func TestConsoleValidation(t *testing.T) {
 		},
 		"port too high": func(s *unifiv1alpha1.ConsoleSpec) {
 			s.Sites[0].Allow.PortForwards.Ports = []unifiv1alpha1.PortRange{"70000"}
+		},
+		"bad CIDR for a zone pair": func(s *unifiv1alpha1.ConsoleSpec) {
+			s.Sites[0].Allow.ZonePairs[0].Destinations = []string{"IoT"}
+		},
+		"bad port for a zone pair": func(s *unifiv1alpha1.ConsoleSpec) {
+			s.Sites[0].Allow.ZonePairs[0].Ports = []unifiv1alpha1.PortRange{"0"}
 		},
 		"descending port range": func(s *unifiv1alpha1.ConsoleSpec) {
 			s.Sites[0].Allow.PortForwards.ReservedPorts = []unifiv1alpha1.PortRange{"900-80"}

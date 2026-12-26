@@ -69,24 +69,28 @@ func (r *Reconciler) planForwards(
 
 // rejectForwards reports that the console of the forwards does not exist.
 func (r *Reconciler) rejectForwards(ctx context.Context, name string, forwards *forwardSet) error {
-	message := fmt.Sprintf("Console %q does not exist", name)
+	missing := consoleNotFound(name)
 	for i := range forwards.active {
 		if err := r.updateForward(ctx, &forwards.active[i], func(status *unifiv1alpha1.PortForwardStatus) {
-			setDecision(status, forwards.active[i].Generation, decision{
-				reason:  unifiv1alpha1.ReasonConsoleNotFound,
-				message: message,
-				action:  unifiv1alpha1.ActionNone,
-			})
+			setDecision(status, forwards.active[i].Generation, decision{outcome: missing})
 		}); err != nil {
 			return err
 		}
 	}
 	for i := range forwards.deleting {
-		if err := r.blockDeletion(ctx, &forwards.deleting[i], message); err != nil {
+		if err := r.blockDeletion(ctx, &forwards.deleting[i], missing.message); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func consoleNotFound(name string) outcome {
+	return outcome{
+		reason:  unifiv1alpha1.ReasonConsoleNotFound,
+		message: fmt.Sprintf("Console %q does not exist", name),
+		action:  unifiv1alpha1.ActionNone,
+	}
 }
 
 // suspendForwards reports that the console could not be read. The last decision
@@ -97,11 +101,7 @@ func (r *Reconciler) suspendForwards(
 	forwards := slices.Concat(set.active, set.deleting)
 	for i := range forwards {
 		if err := r.updateForward(ctx, &forwards[i], func(status *unifiv1alpha1.PortForwardStatus) {
-			meta.SetStatusCondition(&status.Conditions, metav1.Condition{
-				Type: unifiv1alpha1.ConditionProgrammed, Status: metav1.ConditionUnknown, Reason: reason,
-				Message:            "The console could not be read, see the Console's status",
-				ObservedGeneration: forwards[i].Generation,
-			})
+			meta.SetStatusCondition(&status.Conditions, notRead(reason, forwards[i].Generation))
 		}); err != nil {
 			return err
 		}
@@ -114,30 +114,34 @@ func setDecision(status *unifiv1alpha1.PortForwardStatus, generation int64, d de
 	status.Site = d.site
 	status.Target = d.target
 	status.PlannedAction = d.action
+	setConditions(&status.Conditions, generation, d.outcome)
+}
 
+// setConditions sets Accepted and Programmed.
+func setConditions(conditions *[]metav1.Condition, generation int64, o outcome) {
 	accepted := metav1.Condition{
 		Type: unifiv1alpha1.ConditionAccepted, Status: metav1.ConditionFalse,
-		Reason: d.reason, Message: d.message, ObservedGeneration: generation,
+		Reason: o.reason, Message: o.message, ObservedGeneration: generation,
 	}
 	programmed := metav1.Condition{
 		Type: unifiv1alpha1.ConditionProgrammed, Status: metav1.ConditionFalse, ObservedGeneration: generation,
 	}
-	if d.reason == unifiv1alpha1.ReasonAccepted {
+	if o.reason == unifiv1alpha1.ReasonAccepted {
 		accepted.Status = metav1.ConditionTrue
 	}
 	switch {
-	case d.err != nil:
-		programmed.Reason, programmed.Message = unifiv1alpha1.ReasonProgrammingFailed, d.err.Error()
-	case d.action != unifiv1alpha1.ActionNone:
-		programmed.Reason, programmed.Message = unifiv1alpha1.ReasonObserveOnly, d.plan
+	case o.err != nil:
+		programmed.Reason, programmed.Message = unifiv1alpha1.ReasonProgrammingFailed, o.err.Error()
+	case o.action != unifiv1alpha1.ActionNone:
+		programmed.Reason, programmed.Message = unifiv1alpha1.ReasonObserveOnly, o.plan
 	case accepted.Status == metav1.ConditionTrue:
 		programmed.Status = metav1.ConditionTrue
 		programmed.Reason, programmed.Message = unifiv1alpha1.ReasonInSync, "The console matches the request"
 	default:
 		programmed.Reason, programmed.Message = unifiv1alpha1.ReasonNotAccepted, "Nothing to change on the console"
 	}
-	meta.SetStatusCondition(&status.Conditions, accepted)
-	meta.SetStatusCondition(&status.Conditions, programmed)
+	meta.SetStatusCondition(conditions, accepted)
+	meta.SetStatusCondition(conditions, programmed)
 }
 
 func (r *Reconciler) updateForward(
@@ -208,9 +212,18 @@ func (r *Reconciler) consolesOfService(ctx context.Context, service client.Objec
 	})
 }
 
-// consolesOfNamespace maps a Namespace to the consoles of the PortForwards in it.
+// consolesOfNamespace maps a Namespace to the consoles that anything in it uses.
 func (r *Reconciler) consolesOfNamespace(ctx context.Context, namespace client.Object) []reconcile.Request {
-	return r.consolesOf(ctx, namespace.GetName(), func(*unifiv1alpha1.PortForward) bool { return true })
+	requests := r.consolesOf(ctx, namespace.GetName(), func(*unifiv1alpha1.PortForward) bool { return true })
+	var policies unifiv1alpha1.FirewallPolicyList
+	if err := r.List(ctx, &policies, client.InNamespace(namespace.GetName())); err != nil {
+		log.FromContext(ctx).Error(err, "mapping an event to consoles", "namespace", namespace.GetName())
+		return requests
+	}
+	for i := range policies.Items {
+		requests = append(requests, consoleOfPolicy(ctx, &policies.Items[i])...)
+	}
+	return requests
 }
 
 func (r *Reconciler) consolesOf(

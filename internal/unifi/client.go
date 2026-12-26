@@ -59,6 +59,97 @@ type PortForward struct {
 	Interface string `json:"pfwd_interface"`
 }
 
+// OriginUser marks a policy that was made through the UI or the API, as opposed to
+// one that UniFi made itself.
+const OriginUser = "USER_DEFINED"
+
+// FirewallPolicy is a zone-based firewall policy. It leaves out the description
+// and the logging settings, which do not affect traffic.
+type FirewallPolicy struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Enabled  bool   `json:"enabled"`
+	Metadata struct {
+		Origin string `json:"origin"`
+	} `json:"metadata"`
+	Action struct {
+		Type               string `json:"type"`
+		AllowReturnTraffic bool   `json:"allowReturnTraffic"`
+	} `json:"action"`
+	Scope                 PolicyScope    `json:"ipProtocolScope"`
+	Source                PolicyEndpoint `json:"source"`
+	Destination           PolicyEndpoint `json:"destination"`
+	ConnectionStateFilter []string       `json:"connectionStateFilter"`
+	IPsecFilter           string         `json:"ipsecFilter"`
+	Schedule              *struct {
+		Mode string `json:"mode"`
+	} `json:"schedule"`
+}
+
+// PolicyScope is the IP version and protocol that a policy matches.
+type PolicyScope struct {
+	IPVersion      string          `json:"ipVersion"`
+	ProtocolFilter *ProtocolFilter `json:"protocolFilter"`
+}
+
+// ProtocolFilter matches a named protocol or a preset. Other types leave both empty.
+type ProtocolFilter struct {
+	Type          string        `json:"type"`
+	MatchOpposite bool          `json:"matchOpposite"`
+	Protocol      *ProtocolName `json:"protocol"`
+	Preset        *ProtocolName `json:"preset"`
+}
+
+// ProtocolName is the name of a protocol or of a preset.
+type ProtocolName struct {
+	Name string `json:"name"`
+}
+
+// PolicyEndpoint is one side of the traffic that a policy matches.
+type PolicyEndpoint struct {
+	ZoneID        string         `json:"zoneId"`
+	TrafficFilter *TrafficFilter `json:"trafficFilter"`
+}
+
+// TrafficFilter narrows an endpoint by address and port. Other types, such as
+// networks and domains, leave both empty.
+type TrafficFilter struct {
+	Type             string      `json:"type"`
+	IPAddressFilter  *IPFilter   `json:"ipAddressFilter"`
+	PortFilter       *PortFilter `json:"portFilter"`
+	MACAddressFilter string      `json:"macAddressFilter"`
+}
+
+// IPFilter matches IP addresses. A filter by list leaves Items empty.
+type IPFilter struct {
+	Type          string      `json:"type"`
+	MatchOpposite bool        `json:"matchOpposite"`
+	Items         []IPMatcher `json:"items"`
+}
+
+// IPMatcher matches an address, a subnet, or a range, which leaves Value empty.
+type IPMatcher struct {
+	Type  string `json:"type"`
+	Value string `json:"value"`
+	Start string `json:"start"`
+	Stop  string `json:"stop"`
+}
+
+// PortFilter matches ports. A filter by list leaves Items empty.
+type PortFilter struct {
+	Type          string        `json:"type"`
+	MatchOpposite bool          `json:"matchOpposite"`
+	Items         []PortMatcher `json:"items"`
+}
+
+// PortMatcher matches a port, or a range, which leaves Value empty.
+type PortMatcher struct {
+	Type  string `json:"type"`
+	Value int    `json:"value"`
+	Start int    `json:"start"`
+	Stop  int    `json:"stop"`
+}
+
 // Client talks to one console.
 type Client struct {
 	baseURL string
@@ -112,6 +203,11 @@ func (c *Client) Sites(ctx context.Context) ([]Site, error) {
 // Zones lists the firewall zones of a site.
 func (c *Client) Zones(ctx context.Context, site Site) ([]Zone, error) {
 	return list[Zone](ctx, c, integrationPath+"/sites/"+url.PathEscape(site.ID)+"/firewall/zones")
+}
+
+// FirewallPolicies lists the firewall policies of a site.
+func (c *Client) FirewallPolicies(ctx context.Context, site Site) ([]FirewallPolicy, error) {
+	return list[FirewallPolicy](ctx, c, integrationPath+"/sites/"+url.PathEscape(site.ID)+"/firewall/policies")
 }
 
 // PortForwards lists the port forwards of a site through the undocumented API.

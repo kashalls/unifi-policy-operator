@@ -1,4 +1,5 @@
-// Package console reconciles Consoles and the PortForwards that use them.
+// Package console reconciles Consoles and the PortForwards and FirewallPolicies that
+// use them.
 package console
 
 import (
@@ -34,8 +35,8 @@ const (
 var errCredentials = errors.New("credentials unavailable")
 
 // Reconciler brings a console in line with its PortForwards, or reports what that
-// would change, depending on the mode. One pass covers the whole console, so that competing requests
-// are decided together.
+// would change, depending on the mode. For FirewallPolicies it only reports. One pass
+// covers the whole console, so that competing requests are decided together.
 type Reconciler struct {
 	client.Client
 	// SecretReader reads credentials without a cache. A cached client would list
@@ -49,6 +50,8 @@ type Reconciler struct {
 // +kubebuilder:rbac:groups=unifi.ok8.sh,resources=consoles/status,verbs=get;patch;update
 // +kubebuilder:rbac:groups=unifi.ok8.sh,resources=portforwards,verbs=get;list;patch;watch
 // +kubebuilder:rbac:groups=unifi.ok8.sh,resources=portforwards/status,verbs=get;patch;update
+// +kubebuilder:rbac:groups=unifi.ok8.sh,resources=firewallpolicies,verbs=get;list;watch
+// +kubebuilder:rbac:groups=unifi.ok8.sh,resources=firewallpolicies/status,verbs=get;patch;update
 // +kubebuilder:rbac:groups="",resources=namespaces;services,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",namespace=unifi-policy-operator,resources=secrets,verbs=get
 
@@ -58,15 +61,20 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	policies, err := r.loadPolicies(ctx, req.Name)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
 	var console unifiv1alpha1.Console
 	if err := r.Get(ctx, req.NamespacedName, &console); apierrors.IsNotFound(err) {
-		return ctrl.Result{}, r.rejectForwards(ctx, req.Name, forwards)
+		return ctrl.Result{}, errors.Join(
+			r.rejectForwards(ctx, req.Name, forwards), r.rejectPolicies(ctx, req.Name, policies))
 	} else if err != nil {
 		return ctrl.Result{}, err
 	}
 	original := console.DeepCopy()
 
-	done, err := r.sync(ctx, &console, forwards)
+	done, err := r.sync(ctx, &console, forwards, policies)
 	reason := failureReason(err)
 	switch {
 	case err == nil:
@@ -85,7 +93,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 
 	if reason != "" {
-		return ctrl.Result{RequeueAfter: retryInterval}, r.suspendForwards(ctx, forwards, reason)
+		return ctrl.Result{RequeueAfter: retryInterval}, errors.Join(
+			r.suspendForwards(ctx, forwards, reason), r.suspendPolicies(ctx, policies, reason))
 	}
 	if !done {
 		return ctrl.Result{RequeueAfter: retryInterval}, nil
@@ -93,11 +102,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	return ctrl.Result{RequeueAfter: resyncInterval}, nil
 }
 
-// sync makes one pass over the console and its PortForwards. It sets the status
+// sync makes one pass over the console and what uses it. It sets the status
 // of the console, but leaves saving it to the caller. The result is false if a
 // change has to be tried again.
 func (r *Reconciler) sync(
-	ctx context.Context, console *unifiv1alpha1.Console, forwards *forwardSet,
+	ctx context.Context, console *unifiv1alpha1.Console, forwards *forwardSet, policies []unifiv1alpha1.FirewallPolicy,
 ) (bool, error) {
 	apiKey, err := r.apiKey(ctx, console.Spec.CredentialsSecretRef)
 	if err != nil {
@@ -110,7 +119,7 @@ func (r *Reconciler) sync(
 	api := unifi.New(console.Spec.URL, apiKey, console.Spec.InsecureSkipTLSVerify)
 	defer api.Close()
 
-	seen, err := observe(ctx, api, console, len(forwards.active)+len(forwards.deleting) > 0)
+	seen, err := observe(ctx, api, console, len(forwards.active)+len(forwards.deleting) > 0, len(policies) > 0)
 	if err != nil {
 		return false, err
 	}
@@ -133,6 +142,9 @@ func (r *Reconciler) sync(
 		}); err != nil {
 			return false, err
 		}
+	}
+	if err := r.reportPolicies(ctx, console, seen, policies); err != nil {
+		return false, err
 	}
 	released, err := r.release(ctx, console, seen, forwards.deleting)
 	if err != nil {
@@ -159,6 +171,8 @@ type observation struct {
 	unresolved []string
 	// forwards holds every port forward on each site, by site name.
 	forwards map[string][]unifi.PortForward
+	// policies holds every firewall policy on each site, by site name.
+	policies map[string][]unifi.FirewallPolicy
 	// targets holds the allowed targets of each site, by site name.
 	targets map[string][]string
 	// unifiSites holds the sites as the API returned them, by name.
@@ -170,11 +184,26 @@ func (o *observation) remove(site, id string) {
 	o.forwards[site] = slices.DeleteFunc(o.forwards[site], func(f unifi.PortForward) bool { return f.ID == id })
 }
 
+// zoneID returns the ID of a zone that the spec names, or "" if it was not found.
+func (o *observation) zoneID(site, zone string) string {
+	for _, s := range o.sites {
+		if s.Name != site {
+			continue
+		}
+		for _, z := range s.Zones {
+			if z.Name == zone {
+				return z.ID
+			}
+		}
+	}
+	return ""
+}
+
 // observe reads the console. It reads port forwards only if something needs them,
 // because they come from an undocumented API. Requests need them even without
 // allowed targets, so that a forward which is no longer allowed is noticed.
 func observe(
-	ctx context.Context, api *unifi.Client, console *unifiv1alpha1.Console, hasRequests bool,
+	ctx context.Context, api *unifi.Client, console *unifiv1alpha1.Console, hasForwards, hasPolicies bool,
 ) (*observation, error) {
 	version, err := api.Version(ctx)
 	if err != nil {
@@ -188,6 +217,7 @@ func observe(
 	seen := &observation{
 		version:    version,
 		forwards:   map[string][]unifi.PortForward{},
+		policies:   map[string][]unifi.FirewallPolicy{},
 		targets:    map[string][]string{},
 		unifiSites: map[string]unifi.Site{},
 	}
@@ -216,12 +246,19 @@ func observe(
 			}
 		}
 
-		if hasRequests || console.Spec.Mode == unifiv1alpha1.ModeEnforce || len(spec.Allow.PortForwards.Targets) > 0 {
+		if hasForwards || console.Spec.Mode == unifiv1alpha1.ModeEnforce || len(spec.Allow.PortForwards.Targets) > 0 {
 			forwards, err := api.PortForwards(ctx, site)
 			if err != nil {
 				return nil, &consoleError{err}
 			}
 			seen.forwards[site.Name] = forwards
+		}
+		if hasPolicies {
+			policies, err := api.FirewallPolicies(ctx, site)
+			if err != nil {
+				return nil, &consoleError{err}
+			}
+			seen.policies[site.Name] = policies
 		}
 		seen.sites = append(seen.sites, status)
 	}
@@ -343,6 +380,8 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&unifiv1alpha1.Console{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		Watches(&unifiv1alpha1.PortForward{}, handler.EnqueueRequestsFromMapFunc(consoleOfForward),
+			builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		Watches(&unifiv1alpha1.FirewallPolicy{}, handler.EnqueueRequestsFromMapFunc(consoleOfPolicy),
 			builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		Watches(&corev1.Service{}, handler.EnqueueRequestsFromMapFunc(r.consolesOfService),
 			builder.WithPredicates(serviceTargetChanged)).

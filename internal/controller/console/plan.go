@@ -25,23 +25,28 @@ type request struct {
 	service *corev1.Service
 }
 
-// decision is the outcome for one request.
-type decision struct {
+// outcome is what was decided for a request of any kind.
+type outcome struct {
 	reason  string
 	message string
 	site    string
-	target  string
 	action  unifiv1alpha1.PlannedAction
 	// plan describes the action.
 	plan string
+	// err is why the action could not be carried out.
+	err error
+}
+
+// decision is the outcome for one PortForward.
+type decision struct {
+	outcome
+	target string
 	// name is the marked name of the forward on the console.
 	name string
 	// have is the forward on the console, or nil if there is none.
 	have *unifi.PortForward
 	// want is the forward to create, or the one to change have into.
 	want unifi.PortForward
-	// err is why the action could not be carried out.
-	err error
 }
 
 // claim is a WAN port that a request in this cluster holds.
@@ -91,23 +96,16 @@ func decide(
 	forward := req.forward
 	site, message := findSite(console, seen, forward.Spec.ConsoleRef.Site)
 	if site == nil {
-		return decision{reason: unifiv1alpha1.ReasonSiteNotFound, message: message}, nil, nil
+		return decision{outcome: outcome{reason: unifiv1alpha1.ReasonSiteNotFound, message: message}}, nil, nil
 	}
-	d := decision{site: site.Name}
+	d := decision{outcome: outcome{site: site.Name}}
 	reject := func(reason, format string, args ...any) decision {
 		d.reason, d.message = reason, fmt.Sprintf(format, args...)
 		return d
 	}
 
-	// A nil selector converts to one that matches nothing.
-	namespaces, err := metav1.LabelSelectorAsSelector(site.Allow.Namespaces)
-	if err != nil {
-		return reject(unifiv1alpha1.ReasonNotAllowed,
-			"Site %q has an invalid namespaces selector: %s", site.Name, err), nil, nil
-	}
-	if !namespaces.Matches(labels.Set(req.namespaceLabels)) {
-		return reject(unifiv1alpha1.ReasonNotAllowed,
-			"Site %q does not allow namespace %q", site.Name, forward.Namespace), nil, nil
+	if message := checkNamespace(site, forward.Namespace, req.namespaceLabels); message != "" {
+		return reject(unifiv1alpha1.ReasonNotAllowed, "%s", message), nil, nil
 	}
 	port := int(forward.Spec.Port)
 	reserved, err := anyContains(site.Allow.PortForwards.ReservedPorts, port)
@@ -158,6 +156,19 @@ func decide(
 		}
 	}
 	return reject(unifiv1alpha1.ReasonAccepted, "The request is allowed and its target exists"), held, nil
+}
+
+// checkNamespace returns why site does not allow the namespace, or "" if it does.
+func checkNamespace(site *unifiv1alpha1.Site, namespace string, namespaceLabels map[string]string) string {
+	// A nil selector converts to one that matches nothing.
+	selector, err := metav1.LabelSelectorAsSelector(site.Allow.Namespaces)
+	if err != nil {
+		return fmt.Sprintf("Site %q has an invalid namespaces selector: %s", site.Name, err)
+	}
+	if !selector.Matches(labels.Set(namespaceLabels)) {
+		return fmt.Sprintf("Site %q does not allow namespace %q", site.Name, namespace)
+	}
+	return ""
 }
 
 // planAction works out the change that would bring the console in line with d.
@@ -270,7 +281,7 @@ func serviceProtocols(protocol unifiv1alpha1.Protocol) []corev1.Protocol {
 	}
 }
 
-// Values in the UniFi API.
+// Values in the undocumented UniFi API.
 const (
 	primaryWAN = "wan"
 
