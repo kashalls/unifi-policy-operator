@@ -1,9 +1,10 @@
 // Package unifi is a client for a local UniFi Network console. It can change port
-// forwards and only reads the rest.
+// forwards and firewall policies, and only reads the rest.
 package unifi
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -12,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -29,8 +31,8 @@ const (
 // ErrUnauthorized means the console rejected the API key.
 var ErrUnauthorized = errors.New("console rejected the API key")
 
-// ErrNotOwned means a port forward no longer has the expected name.
-var ErrNotOwned = errors.New("port forward was renamed or replaced")
+// ErrNotOwned means an object no longer has the expected name.
+var ErrNotOwned = errors.New("object was renamed or replaced")
 
 // Site is a UniFi site.
 type Site struct {
@@ -66,38 +68,62 @@ const OriginUser = "USER_DEFINED"
 // FirewallPolicy is a zone-based firewall policy. It leaves out the description
 // and the logging settings, which do not affect traffic.
 type FirewallPolicy struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	Enabled  bool   `json:"enabled"`
-	Metadata struct {
-		Origin string `json:"origin"`
-	} `json:"metadata"`
-	Action struct {
+	ID       string         `json:"id,omitempty"`
+	Name     string         `json:"name"`
+	Enabled  bool           `json:"enabled"`
+	Metadata PolicyMetadata `json:"metadata,omitzero"`
+	Action   struct {
 		Type               string `json:"type"`
 		AllowReturnTraffic bool   `json:"allowReturnTraffic"`
 	} `json:"action"`
 	Scope                 PolicyScope    `json:"ipProtocolScope"`
 	Source                PolicyEndpoint `json:"source"`
 	Destination           PolicyEndpoint `json:"destination"`
-	ConnectionStateFilter []string       `json:"connectionStateFilter"`
-	IPsecFilter           string         `json:"ipsecFilter"`
+	ConnectionStateFilter []string       `json:"connectionStateFilter,omitempty"`
+	IPsecFilter           string         `json:"ipsecFilter,omitempty"`
 	Schedule              *struct {
 		Mode string `json:"mode"`
-	} `json:"schedule"`
+	} `json:"schedule,omitempty"`
+}
+
+// PolicyMetadata says who made a policy.
+type PolicyMetadata struct {
+	Origin string `json:"origin"`
+}
+
+// storedPolicy adds the settings that FirewallPolicy leaves out.
+type storedPolicy struct {
+	FirewallPolicy
+	Description       string `json:"description,omitempty"`
+	LoggingEnabled    bool   `json:"loggingEnabled"`
+	ReportFlowEnabled *bool  `json:"reportFlowEnabled,omitempty"`
+}
+
+// PolicyOrder holds the IDs of the user-defined policies between two zones, in the
+// order that they apply. UniFi's own policies come between the two lists.
+type PolicyOrder struct {
+	BeforeSystem []string `json:"beforeSystemDefined"`
+	AfterSystem  []string `json:"afterSystemDefined"`
+}
+
+// policyOrdering is how the API wraps a PolicyOrder.
+type policyOrdering struct {
+	Order PolicyOrder `json:"orderedFirewallPolicyIds"`
 }
 
 // PolicyScope is the IP version and protocol that a policy matches.
 type PolicyScope struct {
 	IPVersion      string          `json:"ipVersion"`
-	ProtocolFilter *ProtocolFilter `json:"protocolFilter"`
+	ProtocolFilter *ProtocolFilter `json:"protocolFilter,omitempty"`
 }
 
 // ProtocolFilter matches a named protocol or a preset. Other types leave both empty.
+// A preset has no MatchOpposite.
 type ProtocolFilter struct {
 	Type          string        `json:"type"`
-	MatchOpposite bool          `json:"matchOpposite"`
-	Protocol      *ProtocolName `json:"protocol"`
-	Preset        *ProtocolName `json:"preset"`
+	MatchOpposite *bool         `json:"matchOpposite,omitempty"`
+	Protocol      *ProtocolName `json:"protocol,omitempty"`
+	Preset        *ProtocolName `json:"preset,omitempty"`
 }
 
 // ProtocolName is the name of a protocol or of a preset.
@@ -108,16 +134,16 @@ type ProtocolName struct {
 // PolicyEndpoint is one side of the traffic that a policy matches.
 type PolicyEndpoint struct {
 	ZoneID        string         `json:"zoneId"`
-	TrafficFilter *TrafficFilter `json:"trafficFilter"`
+	TrafficFilter *TrafficFilter `json:"trafficFilter,omitempty"`
 }
 
 // TrafficFilter narrows an endpoint by address and port. Other types, such as
 // networks and domains, leave both empty.
 type TrafficFilter struct {
 	Type             string      `json:"type"`
-	IPAddressFilter  *IPFilter   `json:"ipAddressFilter"`
-	PortFilter       *PortFilter `json:"portFilter"`
-	MACAddressFilter string      `json:"macAddressFilter"`
+	IPAddressFilter  *IPFilter   `json:"ipAddressFilter,omitempty"`
+	PortFilter       *PortFilter `json:"portFilter,omitempty"`
+	MACAddressFilter string      `json:"macAddressFilter,omitempty"`
 }
 
 // IPFilter matches IP addresses. A filter by list leaves Items empty.
@@ -130,9 +156,9 @@ type IPFilter struct {
 // IPMatcher matches an address, a subnet, or a range, which leaves Value empty.
 type IPMatcher struct {
 	Type  string `json:"type"`
-	Value string `json:"value"`
-	Start string `json:"start"`
-	Stop  string `json:"stop"`
+	Value string `json:"value,omitempty"`
+	Start string `json:"start,omitempty"`
+	Stop  string `json:"stop,omitempty"`
 }
 
 // PortFilter matches ports. A filter by list leaves Items empty.
@@ -145,9 +171,9 @@ type PortFilter struct {
 // PortMatcher matches a port, or a range, which leaves Value empty.
 type PortMatcher struct {
 	Type  string `json:"type"`
-	Value int    `json:"value"`
-	Start int    `json:"start"`
-	Stop  int    `json:"stop"`
+	Value int    `json:"value,omitempty"`
+	Start int    `json:"start,omitempty"`
+	Stop  int    `json:"stop,omitempty"`
 }
 
 // Client talks to one console.
@@ -207,7 +233,104 @@ func (c *Client) Zones(ctx context.Context, site Site) ([]Zone, error) {
 
 // FirewallPolicies lists the firewall policies of a site.
 func (c *Client) FirewallPolicies(ctx context.Context, site Site) ([]FirewallPolicy, error) {
-	return list[FirewallPolicy](ctx, c, integrationPath+"/sites/"+url.PathEscape(site.ID)+"/firewall/policies")
+	return list[FirewallPolicy](ctx, c, policyPath(site, ""))
+}
+
+// CreateFirewallPolicy creates a firewall policy and returns it with its ID.
+func (c *Client) CreateFirewallPolicy(ctx context.Context, site Site, policy FirewallPolicy) (FirewallPolicy, error) {
+	body := storedPolicy{FirewallPolicy: writable(policy)}
+	var created FirewallPolicy
+	if err := c.do(ctx, http.MethodPost, policyPath(site, ""), body, &created); err != nil {
+		return FirewallPolicy{}, err
+	}
+	return created, nil
+}
+
+// UpdateFirewallPolicy changes the policy with the ID and name of policy. It keeps the
+// description and the logging settings.
+func (c *Client) UpdateFirewallPolicy(ctx context.Context, site Site, policy FirewallPolicy) error {
+	body, err := c.ownedPolicy(ctx, site, policy)
+	if err != nil {
+		return err
+	}
+	if body == nil {
+		return fmt.Errorf("unifi: updating %q: %w", policy.Name, ErrNotOwned)
+	}
+	body.FirewallPolicy = writable(policy)
+	return c.do(ctx, http.MethodPut, policyPath(site, policy.ID), body, nil)
+}
+
+// DeleteFirewallPolicy deletes the policy with the ID and name of policy. It is not an
+// error if there is none with that ID.
+func (c *Client) DeleteFirewallPolicy(ctx context.Context, site Site, policy FirewallPolicy) error {
+	existing, err := c.ownedPolicy(ctx, site, policy)
+	if err != nil || existing == nil {
+		return err
+	}
+	return c.do(ctx, http.MethodDelete, policyPath(site, policy.ID), nil, nil)
+}
+
+// FirewallPolicyOrder returns the order of the policies from one zone to another.
+func (c *Client) FirewallPolicyOrder(ctx context.Context, site Site, fromZoneID, toZoneID string) (PolicyOrder, error) {
+	var ordering policyOrdering
+	err := c.do(ctx, http.MethodGet, orderingPath(site, fromZoneID, toZoneID), nil, &ordering)
+	return ordering.Order, err
+}
+
+// SetFirewallPolicyOrder replaces the order of the policies from one zone to another.
+// It is an error if the console settles on a different order.
+func (c *Client) SetFirewallPolicyOrder(
+	ctx context.Context, site Site, fromZoneID, toZoneID string, order PolicyOrder,
+) error {
+	// The API requires both lists, and nil would be sent as null.
+	order.BeforeSystem = append([]string{}, order.BeforeSystem...)
+	order.AfterSystem = append([]string{}, order.AfterSystem...)
+	var result policyOrdering
+	path := orderingPath(site, fromZoneID, toZoneID)
+	if err := c.do(ctx, http.MethodPut, path, policyOrdering{order}, &result); err != nil {
+		return err
+	}
+	if !slices.Equal(result.Order.BeforeSystem, order.BeforeSystem) ||
+		!slices.Equal(result.Order.AfterSystem, order.AfterSystem) {
+		return errors.New("unifi: the console did not accept the order of the firewall policies")
+	}
+	return nil
+}
+
+// ownedPolicy reads a policy again right before a write, so that one which was renamed
+// in the meantime is left alone. It returns nil if there is none.
+func (c *Client) ownedPolicy(ctx context.Context, site Site, policy FirewallPolicy) (*storedPolicy, error) {
+	policies, err := list[storedPolicy](ctx, c, policyPath(site, ""))
+	if err != nil {
+		return nil, err
+	}
+	index := slices.IndexFunc(policies, func(p storedPolicy) bool { return p.ID == policy.ID })
+	if index < 0 {
+		return nil, nil
+	}
+	if name := policies[index].Name; name != policy.Name {
+		return nil, fmt.Errorf("unifi: %q is now %q: %w", policy.Name, name, ErrNotOwned)
+	}
+	return &policies[index], nil
+}
+
+// writable drops the fields that the console sets itself.
+func writable(policy FirewallPolicy) FirewallPolicy {
+	policy.ID, policy.Metadata = "", PolicyMetadata{}
+	return policy
+}
+
+func policyPath(site Site, id string) string {
+	path := integrationPath + "/sites/" + url.PathEscape(site.ID) + "/firewall/policies"
+	if id != "" {
+		path += "/" + url.PathEscape(id)
+	}
+	return path
+}
+
+func orderingPath(site Site, fromZoneID, toZoneID string) string {
+	query := url.Values{"sourceFirewallZoneId": {fromZoneID}, "destinationFirewallZoneId": {toZoneID}}
+	return policyPath(site, "ordering") + "?" + query.Encode()
 }
 
 // PortForwards lists the port forwards of a site through the undocumented API.
@@ -339,6 +462,7 @@ func list[T any](ctx context.Context, c *Client, path string) ([]T, error) {
 	}
 }
 
+// do sends a request. It ignores the body of the response if dest is nil.
 func (c *Client) do(ctx context.Context, method, path string, body, dest any) error {
 	var payload io.Reader
 	if body != nil {
@@ -366,17 +490,25 @@ func (c *Client) do(ctx context.Context, method, path string, body, dest any) er
 
 	content := io.LimitReader(resp.Body, maxResponseBytes)
 	switch resp.StatusCode {
-	case http.StatusOK:
+	case http.StatusOK, http.StatusCreated:
 	case http.StatusUnauthorized, http.StatusForbidden:
 		return fmt.Errorf("unifi: %s %s: %w (HTTP %d)", method, path, ErrUnauthorized, resp.StatusCode)
 	default:
-		var result legacyMeta
-		if json.NewDecoder(content).Decode(&result) == nil && result.Meta.Message != "" {
-			return fmt.Errorf("unifi: %s %s: HTTP %d: %s", method, path, resp.StatusCode, result.Meta.Message)
+		var result struct {
+			legacyMeta
+			Message string `json:"message"`
+		}
+		if json.NewDecoder(content).Decode(&result) == nil {
+			if message := cmp.Or(result.Meta.Message, result.Message); message != "" {
+				return fmt.Errorf("unifi: %s %s: HTTP %d: %s", method, path, resp.StatusCode, message)
+			}
 		}
 		return fmt.Errorf("unifi: %s %s: unexpected HTTP %d", method, path, resp.StatusCode)
 	}
 
+	if dest == nil {
+		return nil
+	}
 	if err := json.NewDecoder(content).Decode(dest); err != nil {
 		return fmt.Errorf("unifi: %s %s: decoding response: %w", method, path, err)
 	}

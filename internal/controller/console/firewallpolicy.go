@@ -315,7 +315,7 @@ func protocolFilter(protocol unifiv1alpha1.Protocol) *unifi.ProtocolFilter {
 	if protocol == unifiv1alpha1.ProtocolTCPUDP {
 		return &unifi.ProtocolFilter{Type: protocolPreset, Preset: name}
 	}
-	return &unifi.ProtocolFilter{Type: protocolNamed, Protocol: name}
+	return &unifi.ProtocolFilter{Type: protocolNamed, MatchOpposite: new(false), Protocol: name}
 }
 
 func ipFilter(prefixes []netip.Prefix) *unifi.IPFilter {
