@@ -3,8 +3,7 @@
 Manage UniFi port forwards and firewall policies from Kubernetes.
 
 > **Status: early development.** The operator only reports what it would change until you set
-> `mode: Enforce` on the `Console`. Writing firewall policies has not been tested against a real console
-> yet, see [UniFi API support](#unifi-api-support).
+> `mode: Enforce` on the `Console`.
 
 The network stays yours, and the cluster gets control of a slice you define.
 
@@ -27,11 +26,11 @@ The operator ties each port forward to its Service. When the Service goes away, 
 
 All kinds are in the `unifi.ok8.sh` API group.
 
-| Kind             | Scope      | UniFi API           | Status                       |
-| ---------------- | ---------- | ------------------- | ---------------------------- |
-| `Console`        | Cluster    | Both                | Works                        |
-| `PortForward`    | Namespaced | Older, undocumented | Works                        |
-| `FirewallPolicy` | Namespaced | Official            | Not tested on a real console |
+| Kind             | Scope      | UniFi API           | Status |
+| ---------------- | ---------- | ------------------- | ------ |
+| `Console`        | Cluster    | Both                | Works  |
+| `PortForward`    | Namespaced | Older, undocumented | Works  |
+| `FirewallPolicy` | Namespaced | Official            | Works  |
 
 Not in scope: networks, Wi-Fi, devices, DNS (use ExternalDNS), the legacy non-zone firewall, and the UniFi cloud connector.
 
@@ -252,7 +251,7 @@ It compares IPs only, not ports. If another Service has already taken over the I
 
 Based on the [UniFi Network 11.1.65 OpenAPI spec](https://developer.ui.com/network/v11.1.65/openapi.json):
 
-- **Firewall policies:** create, read, update, delete and ordering are all available. The writes follow the spec, but have only been tested against a fake console. On a real one, a new disabled policy was listed last in the order and could be moved.
+- **Firewall policies:** create, read, update, delete and ordering are all available. Create, update and delete were tested with the operator on Network 11.1.67, where a new policy came last in the order. Correcting a wrong order and moving a policy to other zones have only been tested with the operator against a fake console.
 - **Port forwards:** there are no endpoints, so `PortForward` depends on the older undocumented API (`/proxy/network/api/s/<site>/rest/portforward`). A UniFi update could break it. Create, read, update and delete were tested by hand with an API key on Network 11.1.67, using a disabled forward named with the ownership marker.
 
 Both sit behind a small internal client interface so that an API change stays contained.
@@ -261,7 +260,6 @@ Both sit behind a small internal client interface so that an API change stays co
 
 - [ ] How should a `PortForward` choose a WAN other than the primary? The API takes a `pfwd_interface` value.
 - [ ] How does UniFi assign a zone to a BGP address outside every UniFi network?
-- [ ] Does UniFi return a firewall policy the way it was sent? The spec lists protocol names in both upper and lower case.
 - [ ] What is the minimum supported UniFi Network version?
 
 ## Roadmap
@@ -271,7 +269,6 @@ Both sit behind a small internal client interface so that an API change stays co
 - [x] **`PortForward` in `Enforce` mode:** writes, finalizers, drift correction and orphan cleanup.
 - [x] **`FirewallPolicy` in `Observe` mode:** check the allowlist, resolve zones, and report planned changes.
 - [x] **`FirewallPolicy` in `Enforce` mode:** writes, finalizers, orphan cleanup and ordering.
-- [ ] **Test `FirewallPolicy` writes on a real console.**
 
 Later, if needed: cross-namespace targets through `ReferenceGrant`, and `ACLRule`, which the official API already supports.
 
